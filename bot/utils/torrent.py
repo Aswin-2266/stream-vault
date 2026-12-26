@@ -1,11 +1,14 @@
 import os
 import re
+import base64
 import requests
 import subprocess
 import shutil
 import urllib.parse
 import functools
 from bot.handlers.indexer import format_size
+
+MAGNET_REGEX = re.compile(r"magnet:\?[^\s<>\"'`]+", re.IGNORECASE)
 
 YTS_API_URL = "https://yts.mx/api/v2/list_movies.json"
 APIBAY_API_URL = "https://apibay.org/q.php"
@@ -148,6 +151,86 @@ def extract_language_and_title(query: str) -> tuple[str, str | None]:
 def get_cached_torrent(info_hash: str) -> dict | None:
     """Retrieves a cached torrent release by info hash"""
     return TORRENT_CACHE.get(info_hash.upper())
+
+def cache_torrent(item: dict) -> None:
+    """Stores a torrent release dict in TORRENT_CACHE keyed by uppercase hash."""
+    info_hash = (item.get("hash") or "").upper()
+    if info_hash:
+        TORRENT_CACHE[info_hash] = item
+
+def extract_magnets(text: str) -> list[str]:
+    """Extracts unique magnet URIs from arbitrary pasted text."""
+    if not text:
+        return []
+    found = []
+    seen = set()
+    for match in MAGNET_REGEX.findall(text):
+        cleaned = match.rstrip(").,;!?]}]")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            found.append(cleaned)
+    return found
+
+def enrich_magnet(magnet: str) -> str:
+    """Appends missing STANDARD_TRACKERS to a magnet URI without duplicating existing ones."""
+    if not magnet or not magnet.lower().startswith("magnet:?"):
+        return magnet
+    query_str = magnet.split("?", 1)[1]
+    existing_params = urllib.parse.parse_qsl(query_str, keep_blank_values=True)
+    existing_trackers = {v.strip().lower() for k, v in existing_params if k == "tr"}
+    extra_parts = []
+    for tr in STANDARD_TRACKERS:
+        if tr.strip().lower() not in existing_trackers:
+            extra_parts.append(f"tr={urllib.parse.quote(tr, safe='')}")
+    if not extra_parts:
+        return magnet
+    sep = "&" if query_str and not query_str.endswith("&") else ""
+    return f"{magnet}{sep}{'&'.join(extra_parts)}"
+
+def parse_magnet(magnet: str) -> dict | None:
+    """
+    Parses a magnet URI (40-char hex or 32-char base32 btih), normalizes its hash
+    to uppercase hex, extracts display name & trackers, and appends standard trackers.
+    """
+    if not magnet or not magnet.lower().startswith("magnet:?"):
+        return None
+    query_str = magnet.split("?", 1)[1]
+    params = urllib.parse.parse_qs(query_str, keep_blank_values=True)
+
+    xt_values = params.get("xt", [])
+    raw_hash = ""
+    for xt in xt_values:
+        m = re.match(r"urn:btih:([a-zA-Z0-9]+)", xt.strip(), re.IGNORECASE)
+        if m:
+            raw_hash = m.group(1).strip()
+            break
+
+    if not raw_hash:
+        return None
+
+    info_hash = raw_hash.upper()
+    if len(raw_hash) == 32:
+        try:
+            info_hash = base64.b32decode(raw_hash.upper()).hex().upper()
+        except Exception:
+            info_hash = raw_hash.upper()
+
+    dn_list = params.get("dn", [])
+    title = urllib.parse.unquote_plus(dn_list[0]).strip() if dn_list and dn_list[0].strip() else f"Magnet {info_hash[:10]}"
+    trackers = params.get("tr", [])
+    enriched = enrich_magnet(magnet)
+
+    return {
+        "hash": info_hash,
+        "title": title,
+        "magnet": enriched,
+        "trackers": trackers,
+        "size": "Detecting...",
+        "seeds": 0,
+        "languages": detect_audio_languages(title),
+        "quality": detect_resolution(title),
+        "source": "Direct Magnet"
+    }
 
 def detect_audio_languages(title: str) -> str:
     """Detects audio languages present in release title and returns clean string"""

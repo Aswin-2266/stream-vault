@@ -28,11 +28,13 @@ async def start_handler(client: Client, message: Message):
         "Just type any movie or series name directly in this chat! (e.g. `Interstellar`, `Mirzapur`, `Leo`)\n\n"
         "⚡ **Available Commands:**\n"
         "• `/start` — Show this help menu & system status\n"
+        "• `/leech` — Paste a magnet link or send a `.torrent` file (or paste directly!)\n"
+        "• `/status` — Check Oracle VM CPU, RAM, disk, GPU & leech queue\n"
         "• `/index @channel` — Index files from a public Telegram channel\n"
         "• `/logs` — View recent system activity logs\n"
         "• `/errors` — View recent system error logs\n\n"
         "💡 **Direct Streaming:**\n"
-        "Forward any video to get an instant direct stream link.\n\n"
+        "Paste any `magnet:?` link, upload a `.torrent` file, or forward any video to get an instant direct link.\n\n"
         f"📊 **Database Stats:** `{total_files}` indexed files currently in vault."
     )
     

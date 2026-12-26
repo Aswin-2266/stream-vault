@@ -43,11 +43,28 @@ async def root_handler(request):
     """
     return web.Response(text=html, content_type="text/html")
 
+def _build_content_disposition(file_name: str, force_download: bool = False) -> str:
+    safe_name = (file_name or "file").replace('"', "").replace("\r", "").replace("\n", "")
+    mode = "attachment" if force_download else "inline"
+    return f'{mode}; filename="{safe_name}"'
+
+@routes.get("/download/{file_id}")
+async def download_handler(request):
+    """Serves the file as an attachment download with full Range-Request support."""
+    return await _serve_file(request, force_download=True)
+
 @routes.get("/stream/{file_id}")
 async def stream_handler(request):
     """
-    Streams video directly from Telegram using HTTP Range Requests.
-    Accurately maps requested byte ranges into 1 MiB Telegram chunk offsets.
+    Streams video/file directly from local cache or Telegram using HTTP Range Requests.
+    Pass ?dl=1 to force attachment download instead of inline playback.
+    """
+    force_download = request.query.get("dl", "").lower() in ("1", "true", "yes")
+    return await _serve_file(request, force_download=force_download)
+
+async def _serve_file(request, force_download: bool = False):
+    """
+    Accurately maps requested byte ranges into local disk seeks or 1 MiB Telegram chunk offsets.
     """
     file_id = request.match_info.get("file_id")
     file_doc = await db.get_file_by_id(file_id)
@@ -57,9 +74,10 @@ async def stream_handler(request):
 
     file_size = file_doc.get("file_size", 0)
     file_name = file_doc.get("file_name", "video.mp4")
-    mime_type = file_doc.get("mime_type", "video/mp4")
+    mime_type = file_doc.get("mime_type", "application/octet-stream")
     tg_file_id = file_doc.get("file_id", file_id)
     local_path = file_doc.get("local_path")
+    content_disp = _build_content_disposition(file_name, force_download=force_download)
 
     # Local Disk Fast-Stream Acceleration (Zero network lag if cached on Oracle VM)
     if local_path and os.path.isfile(local_path):
@@ -71,7 +89,7 @@ async def stream_handler(request):
             headers = {
                 "Content-Type": mime_type,
                 "Content-Length": str(actual_size),
-                "Content-Disposition": f'inline; filename="{file_name}"',
+                "Content-Disposition": content_disp,
                 "Accept-Ranges": "bytes"
             }
             response = web.StreamResponse(status=200, headers=headers)
@@ -101,7 +119,7 @@ async def stream_handler(request):
             "Content-Type": mime_type,
             "Content-Range": f"bytes {start_byte}-{end_byte}/{actual_size}",
             "Content-Length": str(content_length),
-            "Content-Disposition": f'inline; filename="{file_name}"',
+            "Content-Disposition": content_disp,
             "Accept-Ranges": "bytes"
         }
         response = web.StreamResponse(status=206, headers=headers)
@@ -121,6 +139,9 @@ async def stream_handler(request):
             pass
         return response
 
+    if not tg_file_id:
+        return web.Response(text="File is no longer available locally or in Telegram Vault.", status=404)
+
     range_header = request.headers.get("Range")
     CHUNK_SIZE = 1024 * 1024  # Hydrogram chunk size is 1 MiB
 
@@ -128,7 +149,7 @@ async def stream_handler(request):
         headers = {
             "Content-Type": mime_type,
             "Content-Length": str(file_size),
-            "Content-Disposition": f'inline; filename="{file_name}"',
+            "Content-Disposition": content_disp,
             "Accept-Ranges": "bytes"
         }
         response = web.StreamResponse(status=200, headers=headers)
@@ -157,7 +178,7 @@ async def stream_handler(request):
         "Content-Type": mime_type,
         "Content-Range": f"bytes {start_byte}-{end_byte}/{file_size}",
         "Content-Length": str(content_length),
-        "Content-Disposition": f'inline; filename="{file_name}"',
+        "Content-Disposition": content_disp,
         "Accept-Ranges": "bytes"
     }
 

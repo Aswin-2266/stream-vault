@@ -64,6 +64,8 @@ async def main():
         from hydrogram.types import BotCommand
         await bot.set_bot_commands([
             BotCommand("start", "Start the bot & view available commands"),
+            BotCommand("leech", "Paste a magnet link or .torrent to leech"),
+            BotCommand("status", "Check Oracle VM CPU, RAM, disk & GPU stats"),
             BotCommand("index", "Index files from a public channel (@channel)"),
             BotCommand("logs", "View recent system activity logs"),
             BotCommand("errors", "View recent system error logs")

@@ -92,6 +92,16 @@ class Database:
             return None
         return await self._files.find_one({"$or": [{"file_id": file_id}, {"unique_id": file_id}]})
 
+    async def clear_local_path(self, unique_id: str) -> bool:
+        """Removes local_path from a file document after local cache deletion."""
+        if self._files is None or not unique_id:
+            return False
+        res = await self._files.update_one(
+            {"unique_id": unique_id},
+            {"$unset": {"local_path": ""}, "$set": {"updated_at": datetime.datetime.utcnow()}}
+        )
+        return res.modified_count > 0
+
     async def count_files(self) -> int:
         """Total number of indexed files"""
         if self._files is None:
