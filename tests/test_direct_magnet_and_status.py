@@ -141,6 +141,7 @@ class TestVMLeechDirectFeatures(unittest.TestCase):
         kb_dl = _build_inline_keyboard(task_id=tid, info_hash=tid, phase="downloading", save_to_vault=False)
         callbacks = [btn["callback_data"] for row in kb_dl for btn in row]
         self.assertIn(f"tog_vlt_{tid}", callbacks)
+        self.assertIn(f"ref_leech_{tid}", callbacks)
         self.assertIn(f"can_leech_{tid}", callbacks)
         self.assertIn(f"copy_mag_{tid}", callbacks)
         for cb in callbacks:

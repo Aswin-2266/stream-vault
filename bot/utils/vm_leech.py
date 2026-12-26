@@ -43,10 +43,15 @@ def _build_inline_keyboard(
     keyboard: list[list[dict]] = []
 
     if phase in ("queued", "downloading") and task_id:
-        toggle_label = "☁️ Save to Vault: ON" if save_to_vault else "⏭️ Save to Vault: OFF"
+        toggle_label = "☁️ Vault: ON" if save_to_vault else "⏭️ Vault: OFF"
         keyboard.append([
             {"text": toggle_label, "callback_data": f"tog_vlt_{task_id}"},
+            {"text": "🔄 Refresh", "callback_data": f"ref_leech_{task_id}"},
             {"text": "🛑 Cancel", "callback_data": f"can_leech_{task_id}"}
+        ])
+    elif phase == "uploading" and task_id:
+        keyboard.append([
+            {"text": "🔄 Refresh", "callback_data": f"ref_leech_{task_id}"}
         ])
     elif phase == "done" and task_id:
         action_row = []
@@ -61,6 +66,16 @@ def _build_inline_keyboard(
         keyboard.append([{"text": "📋 Copy Magnet Link", "callback_data": f"copy_mag_{info_hash}"}])
 
     return keyboard
+
+def _format_elapsed(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
 
 def send_telegram_progress(
     bot_token: str,
@@ -81,20 +96,31 @@ def send_telegram_progress(
     phase: str = "",
     save_to_vault: bool = False,
     vault_uploaded: bool = False,
-    has_local_files: bool = False
+    has_local_files: bool = False,
+    downloaded: str = "",
+    peers: str = "",
+    elapsed: str = ""
 ):
     """Sends a fast, non-blocking HTTP REST call to edit the Telegram message with live progress."""
     if not (bot_token and chat_id and message_id):
         return
 
     bar = make_progress_bar(pct)
-    speed_text = f" • 🚀 <code>{html.escape(speed)}/s</code>" if speed else ""
-    eta_text = f" • ⏳ ETA: <code>{html.escape(eta)}</code>" if eta else ""
+    meta_parts = []
+    if downloaded:
+        meta_parts.append(f"📥 <code>{html.escape(downloaded)}</code>")
+    if speed:
+        meta_parts.append(f"🚀 <code>{html.escape(speed)}/s</code>")
+    if eta:
+        meta_parts.append(f"⏳ ETA: <code>{html.escape(eta)}</code>")
+    if peers:
+        meta_parts.append(f"👥 Peers: <code>{html.escape(peers)}</code>")
+    extra_metrics = ("\n" + " • ".join(meta_parts)) if meta_parts else ""
 
     if not status_text:
-        status_line = f"<code>[{bar}] {pct}%</code>{speed_text}{eta_text}"
+        status_line = f"<code>[{bar}] {pct}%</code>{extra_metrics}"
     else:
-        status_line = f"<code>[{bar}] {pct}%</code>\n{status_text}"
+        status_line = f"<code>[{bar}] {pct}%</code>{extra_metrics}\n{status_text}"
 
     stream_section = ""
     if stream_url:
@@ -106,6 +132,12 @@ def send_telegram_progress(
     if phase in ("queued", "downloading"):
         vault_badge = f" • <b>Vault:</b> {'ON' if save_to_vault else 'OFF'}"
 
+    footer_time = ""
+    if phase in ("queued", "downloading", "uploading"):
+        ts = time.strftime("%H:%M:%S")
+        el_txt = f" • Elapsed: <code>{html.escape(elapsed)}</code>" if elapsed else ""
+        footer_time = f"\n🕒 <i>Updated: {ts} UTC</i>{el_txt}"
+
     html_text = (
         f"⚡ <b>Oracle Cloud Native Leech</b>\n\n"
         f"🎬 <b>Title:</b> <code>{html.escape(title)}</code>\n"
@@ -114,7 +146,7 @@ def send_telegram_progress(
         f"{status_line}\n"
         f"{stream_section}"
         f"🌐 <b>Server:</b> Oracle Cloud (<code>140.245.193.224</code>)\n"
-        f"📱 <b>Mobile Hotspot Data Used:</b> <b>0 MB</b>"
+        f"📱 <b>Mobile Hotspot Data Used:</b> <b>0 MB</b>{footer_time}"
     )
 
     # Extract hash for the Copy Magnet button
@@ -892,13 +924,15 @@ class VMLeechManager:
         self.running_procs[task_id] = proc
 
         pct_pattern = re.compile(r'\((\d{1,3})%\)')
-        dl_pattern = re.compile(r'DL:([^\s]+)')
+        bytes_pattern = re.compile(r'([0-9.]+(?:B|KiB|MiB|GiB|TiB|KB|MB|GB))/([0-9.]+(?:B|KiB|MiB|GiB|TiB|KB|MB|GB))')
+        dl_pattern = re.compile(r'DL:([^\s\]]+)')
         eta_pattern = re.compile(r'ETA:([^\s\]]+)')
+        cn_pattern = re.compile(r'CN:(\d+)')
+        sd_pattern = re.compile(r'SEED:(\d+)')
 
         start_time = time.time()
         last_update_time = 0.0
         last_pct = -1
-        metadata_notified = False
         milestones_hit = set()
 
         while True:
@@ -917,33 +951,64 @@ class VMLeechManager:
             if not line_str:
                 continue
 
-            pct_match = pct_pattern.search(line_str)
             now = time.time()
+            elapsed_str = _format_elapsed(now - start_time)
 
-            if not metadata_notified and (now - start_time >= 10.0) and last_pct < 0:
-                metadata_notified = True
-                send_telegram_progress(
-                    config.BOT_TOKEN, chat_id, message_id,
-                    title=title, size=size, seeds=seeds, magnet=magnet,
-                    pct=0,
-                    task_id=task_id,
-                    phase="downloading",
-                    save_to_vault=bool(task.get("save_to_vault")) if task else False,
-                    status_text="🔍 <b>Connecting to BitTorrent swarm &amp; discovering peer metadata...</b>"
-                )
+            pct_match = pct_pattern.search(line_str)
+            bytes_match = bytes_pattern.search(line_str)
+            dl_match = dl_pattern.search(line_str)
+            eta_match = eta_pattern.search(line_str)
+            cn_match = cn_pattern.search(line_str)
+            sd_match = sd_pattern.search(line_str)
 
-            if pct_match:
-                try:
-                    pct = int(pct_match.group(1))
-                except ValueError:
-                    continue
+            is_progress_line = bool(pct_match or dl_match or cn_match or sd_match)
 
-                dl_match = dl_pattern.search(line_str)
-                eta_match = eta_pattern.search(line_str)
+            if is_progress_line:
+                pct = int(pct_match.group(1)) if pct_match else (max(last_pct, 0))
                 speed = dl_match.group(1) if dl_match else ""
                 eta = eta_match.group(1) if eta_match else ""
+                peers = cn_match.group(1) if cn_match else ""
+                active_seeds = sd_match.group(1) if sd_match else str(seeds)
+                downloaded_str = ""
+                display_size = size
 
-                now = time.time()
+                if bytes_match:
+                    downloaded_str = f"{bytes_match.group(1)} / {bytes_match.group(2)}"
+                    total_part = bytes_match.group(2)
+                    if total_part and (size in ("Detecting...", "N/A", "") or "B" in total_part):
+                        display_size = total_part
+                        if task is not None:
+                            task["size"] = total_part
+
+                if "METADATA" in line_str.upper():
+                    status_text = "🔍 <b>Fetching torrent metadata from DHT / peers...</b>"
+                elif pct == 0 and (not speed or speed in ("0B", "0KiB")):
+                    if peers in ("0", ""):
+                        status_text = "🔍 <b>Discovering peers &amp; seeders via DHT / trackers...</b>"
+                    else:
+                        status_text = f"⏳ <b>Connected to {peers} peer(s) ({active_seeds} seed(s)) — waiting for data...</b>"
+                else:
+                    status_text = ""
+
+                # Persist live snapshot so manual [Refresh] always shows fresh data
+                if task is not None:
+                    if sd_match:
+                        task["seeds"] = active_seeds
+                    task["started_at"] = start_time
+                    task["progress"] = {
+                        "pct": pct,
+                        "speed": speed,
+                        "eta": eta,
+                        "downloaded": downloaded_str,
+                        "peers": peers,
+                        "seeds": active_seeds,
+                        "size": display_size,
+                        "status_text": status_text,
+                        "phase": "downloading",
+                        "elapsed": elapsed_str,
+                        "updated_at": now
+                    }
+
                 is_quarter = False
                 for m in [25, 50, 75, 100]:
                     if pct >= m and m not in milestones_hit:
@@ -954,17 +1019,59 @@ class VMLeechManager:
                 time_elapsed = now - last_update_time
                 progress_delta = pct - last_pct
 
-                if is_quarter or (time_elapsed >= 5.0 and progress_delta >= 5):
+                # Auto-refresh on milestones, >=5% jumps (throttled 4s), OR every 10s even while at 0%
+                should_update = (
+                    (is_quarter and time_elapsed >= 2.0)
+                    or (time_elapsed >= 4.0 and progress_delta >= 5)
+                    or (time_elapsed >= 10.0)
+                )
+
+                if should_update:
                     last_update_time = now
                     last_pct = pct
-                    send_telegram_progress(
+                    await asyncio.to_thread(
+                        send_telegram_progress,
                         config.BOT_TOKEN, chat_id, message_id,
-                        title=title, size=size, seeds=seeds, magnet=magnet,
+                        title=title, size=display_size, seeds=active_seeds, magnet=magnet,
                         pct=pct, speed=speed, eta=eta,
+                        status_text=status_text,
                         task_id=task_id,
                         phase="downloading",
-                        save_to_vault=bool(task.get("save_to_vault")) if task else False
+                        save_to_vault=bool(task.get("save_to_vault")) if task else False,
+                        downloaded=downloaded_str,
+                        peers=peers,
+                        elapsed=elapsed_str
                     )
+            elif (now - last_update_time) >= 15.0:
+                # Heartbeat while aria2c is still initializing without printing summary yet
+                last_update_time = now
+                status_text = "🔍 <b>Connecting to BitTorrent swarm &amp; discovering peer metadata...</b>"
+                if task is not None:
+                    task["started_at"] = start_time
+                    task["progress"] = {
+                        "pct": max(last_pct, 0),
+                        "speed": "",
+                        "eta": "",
+                        "downloaded": "",
+                        "peers": "",
+                        "seeds": str(seeds),
+                        "size": size,
+                        "status_text": status_text,
+                        "phase": "downloading",
+                        "elapsed": elapsed_str,
+                        "updated_at": now
+                    }
+                await asyncio.to_thread(
+                    send_telegram_progress,
+                    config.BOT_TOKEN, chat_id, message_id,
+                    title=title, size=size, seeds=seeds, magnet=magnet,
+                    pct=max(last_pct, 0),
+                    status_text=status_text,
+                    task_id=task_id,
+                    phase="downloading",
+                    save_to_vault=bool(task.get("save_to_vault")) if task else False,
+                    elapsed=elapsed_str
+                )
 
         await proc.wait()
         if task_id in self.cancelled_tasks:

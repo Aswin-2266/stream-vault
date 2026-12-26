@@ -1,7 +1,9 @@
 import os
 import re
+import time
 import hashlib
 import logging
+import asyncio
 import requests
 from hydrogram import Client, filters
 from hydrogram.types import (
@@ -21,7 +23,7 @@ from bot.utils.torrent import (
     extract_magnets,
     parse_magnet
 )
-from bot.utils.vm_leech import vm_leech_manager, send_telegram_progress
+from bot.utils.vm_leech import vm_leech_manager, send_telegram_progress, _format_elapsed
 
 logger = logging.getLogger("LeechHandler")
 
@@ -45,10 +47,11 @@ def get_torrent_item(data_str: str) -> dict | None:
     return item
 
 def _build_direct_leech_markup(task_id: str, info_hash: str = "", save_to_vault: bool = False) -> InlineKeyboardMarkup:
-    toggle_label = "☁️ Save to Vault: ON" if save_to_vault else "⏭️ Save to Vault: OFF"
+    toggle_label = "☁️ Vault: ON" if save_to_vault else "⏭️ Vault: OFF"
     rows = [
         [
             InlineKeyboardButton(toggle_label, callback_data=f"tog_vlt_{task_id}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"ref_leech_{task_id}"),
             InlineKeyboardButton("🛑 Cancel", callback_data=f"can_leech_{task_id}")
         ]
     ]
@@ -297,6 +300,74 @@ async def toggle_vault_callback(client: Client, callback: CallbackQuery):
         )
     except Exception:
         pass
+
+@Client.on_callback_query(filters.regex(r"^ref_leech_"))
+async def refresh_leech_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+
+    task_id = callback.data.replace("ref_leech_", "", 1)
+    task = vm_leech_manager.get_task(task_id)
+    if not task:
+        await callback.answer("Task session expired or no longer active.", show_alert=True)
+        return
+
+    if task_id in vm_leech_manager.completed_tasks and task_id not in vm_leech_manager.active_tasks:
+        await callback.answer("Download already complete!")
+        await asyncio.to_thread(
+            send_telegram_progress,
+            config.BOT_TOKEN,
+            callback.message.chat.id,
+            callback.message.id,
+            title=task.get("title", "Torrent"),
+            size=task.get("size", "N/A"),
+            seeds=str(task.get("seeds", 0)),
+            magnet=task.get("magnet", ""),
+            pct=100,
+            stream_url=task.get("primary_stream_url", ""),
+            download_url=task.get("primary_download_url", ""),
+            task_id=task_id,
+            phase="done",
+            vault_uploaded=bool(task.get("vault_uploaded")),
+            has_local_files=bool(task.get("has_local_files")),
+            status_text="✅ <b>Download Complete!</b>"
+        )
+        return
+
+    prog = task.get("progress") or {}
+    is_queued = task_id in vm_leech_manager.pending_tasks and task_id not in vm_leech_manager.active_tasks
+    phase = "queued" if is_queued else prog.get("phase", "downloading")
+    started_at = task.get("started_at")
+    elapsed = _format_elapsed(time.time() - started_at) if started_at else prog.get("elapsed", "")
+
+    status_text = prog.get("status_text", "")
+    if is_queued:
+        status_text = "⏳ <b>Queued on Oracle Cloud VM — waiting for free download slot...</b>"
+    elif not status_text and prog.get("pct", 0) == 0:
+        status_text = "🔍 <b>Discovering peers &amp; seeders via DHT / trackers...</b>"
+
+    await callback.answer("Refreshed live status!")
+    await asyncio.to_thread(
+        send_telegram_progress,
+        config.BOT_TOKEN,
+        callback.message.chat.id,
+        callback.message.id,
+        title=task.get("title", "Torrent"),
+        size=prog.get("size", task.get("size", "N/A")),
+        seeds=str(prog.get("seeds", task.get("seeds", 0))),
+        magnet=task.get("magnet", ""),
+        pct=int(prog.get("pct", 0)),
+        speed=prog.get("speed", ""),
+        eta=prog.get("eta", ""),
+        status_text=status_text,
+        task_id=task_id,
+        phase=phase,
+        save_to_vault=bool(task.get("save_to_vault", False)),
+        downloaded=prog.get("downloaded", ""),
+        peers=prog.get("peers", ""),
+        elapsed=elapsed
+    )
 
 @Client.on_callback_query(filters.regex(r"^can_leech_"))
 async def cancel_leech_callback(client: Client, callback: CallbackQuery):
