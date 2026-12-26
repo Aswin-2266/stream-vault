@@ -32,6 +32,81 @@ def guess_mime_type(file_path: str) -> str:
     mime, _ = mimetypes.guess_type(file_path)
     return mime or "application/octet-stream"
 
+_PCT_PATTERN = re.compile(r'\((\d{1,3})%\)')
+_BYTES_PATTERN = re.compile(r'([0-9.]+(?:B|KiB|MiB|GiB|TiB|KB|MB|GB))/([0-9.]+(?:B|KiB|MiB|GiB|TiB|KB|MB|GB))')
+_DL_PATTERN = re.compile(r'DL:([^\s\]]+)')
+_ETA_PATTERN = re.compile(r'ETA:([^\s\]]+)')
+_CN_PATTERN = re.compile(r'CN:(\d+)')
+_SD_PATTERN = re.compile(r'SEED:(\d+)')
+
+def parse_aria2c_progress_line(line_str: str, default_size: str = "Detecting...", default_seeds: str = "0", last_pct: int = 0) -> dict | None:
+    """
+    Parses a single aria2c stdout status line.
+    Properly treats [METADATA] lines as 0% so tiny metadata reaching (100%)
+    never makes the Telegram progress bar appear stuck at 100% or overwrite real file size.
+    """
+    if not line_str:
+        return None
+
+    is_metadata = "[METADATA]" in line_str.upper() or "METADATA" in line_str.upper() and "B/" in line_str.upper()
+    pct_match = _PCT_PATTERN.search(line_str)
+    bytes_match = _BYTES_PATTERN.search(line_str)
+    dl_match = _DL_PATTERN.search(line_str)
+    eta_match = _ETA_PATTERN.search(line_str)
+    cn_match = _CN_PATTERN.search(line_str)
+    sd_match = _SD_PATTERN.search(line_str)
+
+    if not (is_metadata or pct_match or dl_match or cn_match or sd_match):
+        return None
+
+    speed = dl_match.group(1) if dl_match else ""
+    eta = eta_match.group(1) if eta_match else ""
+    peers = cn_match.group(1) if cn_match else ""
+    active_seeds = sd_match.group(1) if sd_match else str(default_seeds)
+
+    if is_metadata:
+        return {
+            "is_metadata": True,
+            "pct": 0,
+            "speed": speed,
+            "eta": "",
+            "peers": peers,
+            "seeds": active_seeds,
+            "downloaded": "",
+            "size": default_size,
+            "status_text": "🔍 <b>Fetching torrent metadata from DHT / peers...</b>"
+        }
+
+    pct = int(pct_match.group(1)) if pct_match else max(last_pct, 0)
+    downloaded_str = ""
+    display_size = default_size
+
+    if bytes_match:
+        downloaded_str = f"{bytes_match.group(1)} / {bytes_match.group(2)}"
+        total_part = bytes_match.group(2)
+        if total_part and (default_size in ("Detecting...", "N/A", "") or "B" in total_part):
+            display_size = total_part
+
+    if pct == 0 and (not speed or speed in ("0B", "0KiB")):
+        if peers in ("0", ""):
+            status_text = "🔍 <b>Discovering peers &amp; seeders via DHT / trackers...</b>"
+        else:
+            status_text = f"⏳ <b>Connected to {peers} peer(s) ({active_seeds} seed(s)) — waiting for data...</b>"
+    else:
+        status_text = ""
+
+    return {
+        "is_metadata": False,
+        "pct": pct,
+        "speed": speed,
+        "eta": eta,
+        "peers": peers,
+        "seeds": active_seeds,
+        "downloaded": downloaded_str,
+        "size": display_size,
+        "status_text": status_text
+    }
+
 def _build_inline_keyboard(
     task_id: str = "",
     info_hash: str = "",
@@ -923,13 +998,6 @@ class VMLeechManager:
         )
         self.running_procs[task_id] = proc
 
-        pct_pattern = re.compile(r'\((\d{1,3})%\)')
-        bytes_pattern = re.compile(r'([0-9.]+(?:B|KiB|MiB|GiB|TiB|KB|MB|GB))/([0-9.]+(?:B|KiB|MiB|GiB|TiB|KB|MB|GB))')
-        dl_pattern = re.compile(r'DL:([^\s\]]+)')
-        eta_pattern = re.compile(r'ETA:([^\s\]]+)')
-        cn_pattern = re.compile(r'CN:(\d+)')
-        sd_pattern = re.compile(r'SEED:(\d+)')
-
         start_time = time.time()
         last_update_time = 0.0
         last_pct = -1
@@ -954,45 +1022,32 @@ class VMLeechManager:
             now = time.time()
             elapsed_str = _format_elapsed(now - start_time)
 
-            pct_match = pct_pattern.search(line_str)
-            bytes_match = bytes_pattern.search(line_str)
-            dl_match = dl_pattern.search(line_str)
-            eta_match = eta_pattern.search(line_str)
-            cn_match = cn_pattern.search(line_str)
-            sd_match = sd_pattern.search(line_str)
+            parsed = parse_aria2c_progress_line(
+                line_str,
+                default_size=size,
+                default_seeds=str(seeds),
+                last_pct=last_pct
+            )
 
-            is_progress_line = bool(pct_match or dl_match or cn_match or sd_match)
+            if parsed:
+                is_metadata = parsed["is_metadata"]
+                pct = parsed["pct"]
+                speed = parsed["speed"]
+                eta = parsed["eta"]
+                peers = parsed["peers"]
+                active_seeds = parsed["seeds"]
+                downloaded_str = parsed["downloaded"]
+                display_size = parsed["size"]
+                status_text = parsed["status_text"]
 
-            if is_progress_line:
-                pct = int(pct_match.group(1)) if pct_match else (max(last_pct, 0))
-                speed = dl_match.group(1) if dl_match else ""
-                eta = eta_match.group(1) if eta_match else ""
-                peers = cn_match.group(1) if cn_match else ""
-                active_seeds = sd_match.group(1) if sd_match else str(seeds)
-                downloaded_str = ""
-                display_size = size
-
-                if bytes_match:
-                    downloaded_str = f"{bytes_match.group(1)} / {bytes_match.group(2)}"
-                    total_part = bytes_match.group(2)
-                    if total_part and (size in ("Detecting...", "N/A", "") or "B" in total_part):
-                        display_size = total_part
-                        if task is not None:
-                            task["size"] = total_part
-
-                if "METADATA" in line_str.upper():
-                    status_text = "🔍 <b>Fetching torrent metadata from DHT / peers...</b>"
-                elif pct == 0 and (not speed or speed in ("0B", "0KiB")):
-                    if peers in ("0", ""):
-                        status_text = "🔍 <b>Discovering peers &amp; seeders via DHT / trackers...</b>"
-                    else:
-                        status_text = f"⏳ <b>Connected to {peers} peer(s) ({active_seeds} seed(s)) — waiting for data...</b>"
-                else:
-                    status_text = ""
+                if not is_metadata and display_size and display_size != size:
+                    size = display_size
+                    if task is not None:
+                        task["size"] = display_size
 
                 # Persist live snapshot so manual [Refresh] always shows fresh data
                 if task is not None:
-                    if sd_match:
+                    if active_seeds:
                         task["seeds"] = active_seeds
                     task["started_at"] = start_time
                     task["progress"] = {
@@ -1010,25 +1065,27 @@ class VMLeechManager:
                     }
 
                 is_quarter = False
-                for m in [25, 50, 75, 100]:
-                    if pct >= m and m not in milestones_hit:
-                        milestones_hit.add(m)
-                        is_quarter = True
-                        break
+                if not is_metadata:
+                    for m in [25, 50, 75, 100]:
+                        if pct >= m and m not in milestones_hit:
+                            milestones_hit.add(m)
+                            is_quarter = True
+                            break
 
                 time_elapsed = now - last_update_time
                 progress_delta = pct - last_pct
 
-                # Auto-refresh on milestones, >=5% jumps (throttled 4s), OR every 10s even while at 0%
+                # Auto-refresh on real milestones, >=5% jumps (throttled 4s), OR every 10s even while at 0%
                 should_update = (
                     (is_quarter and time_elapsed >= 2.0)
-                    or (time_elapsed >= 4.0 and progress_delta >= 5)
+                    or (not is_metadata and time_elapsed >= 4.0 and progress_delta >= 5)
                     or (time_elapsed >= 10.0)
                 )
 
                 if should_update:
                     last_update_time = now
-                    last_pct = pct
+                    if not is_metadata:
+                        last_pct = pct
                     await asyncio.to_thread(
                         send_telegram_progress,
                         config.BOT_TOKEN, chat_id, message_id,

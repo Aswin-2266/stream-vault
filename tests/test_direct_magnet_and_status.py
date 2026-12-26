@@ -17,7 +17,8 @@ from bot.utils.vm_leech import (
     VMLeechManager,
     find_download_files,
     guess_mime_type,
-    _build_inline_keyboard
+    _build_inline_keyboard,
+    parse_aria2c_progress_line
 )
 from bot.utils.streamer import _build_content_disposition
 from bot.utils.system_stats import (
@@ -155,6 +156,28 @@ class TestVMLeechDirectFeatures(unittest.TestCase):
     def test_content_disposition_helper(self):
         self.assertEqual(_build_content_disposition('movie"1.mp4', force_download=False), 'inline; filename="movie1.mp4"')
         self.assertEqual(_build_content_disposition("archive.zip", force_download=True), 'attachment; filename="archive.zip"')
+
+    def test_parse_aria2c_metadata_never_shows_100_percent(self):
+        meta_line = "[#1a2b3c 16KiB/16KiB(100%) CN:4 SEED:1 DL:8.0KiB] [METADATA]"
+        parsed = parse_aria2c_progress_line(meta_line, default_size="Detecting...", default_seeds="0")
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["is_metadata"])
+        self.assertEqual(parsed["pct"], 0)
+        self.assertEqual(parsed["size"], "Detecting...")
+        self.assertEqual(parsed["peers"], "4")
+        self.assertEqual(parsed["seeds"], "1")
+
+        real_line = "[#1a2b3c 190MiB/3.8GiB(4%) CN:12 SEED:3 DL:4.2MiB ETA:14m30s]"
+        parsed_real = parse_aria2c_progress_line(real_line, default_size="Detecting...", default_seeds="0")
+        self.assertIsNotNone(parsed_real)
+        self.assertFalse(parsed_real["is_metadata"])
+        self.assertEqual(parsed_real["pct"], 4)
+        self.assertEqual(parsed_real["size"], "3.8GiB")
+        self.assertEqual(parsed_real["downloaded"], "190MiB / 3.8GiB")
+        self.assertEqual(parsed_real["speed"], "4.2MiB")
+        self.assertEqual(parsed_real["eta"], "14m30s")
+        self.assertEqual(parsed_real["peers"], "12")
+        self.assertEqual(parsed_real["seeds"], "3")
 
 
 class TestSystemStats(unittest.TestCase):
