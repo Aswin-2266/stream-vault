@@ -54,7 +54,7 @@ def _is_protected_path(filepath: str, protected_dirs: set[str], torrents_dir: st
 def clean_storage(protected_dirs: set[str] | None = None) -> dict:
     """
     Automated FIFO Rolling Storage Purge:
-    1. Removes files older than config.STORAGE_RETENTION_DAYS (default 3 days).
+    1. Removes files older than config.STORAGE_RETENTION_DAYS (default 7 days).
     2. If disk usage exceeds config.MAX_DISK_USAGE_PERCENT (default 75%),
        deletes oldest files first until disk usage drops below the safe threshold.
     Skips active/pending leech task directories so in-progress downloads are never wiped.
