@@ -14,6 +14,7 @@ from hydrogram import Client
 import config
 from bot.utils.database import db
 from bot.utils.cleaner import clean_storage
+from bot.utils.fast_upload import fast_send_document, NonBlockingProgressReporter
 from bot.handlers.indexer import format_size
 
 logger = logging.getLogger("VMLeech")
@@ -638,7 +639,27 @@ class VMLeechManager:
                 mime_type = guess_mime_type(part_path)
 
                 logger.info(f"{file_label}Uploading {part_name}{part_label} to Telegram Vault...")
-                send_telegram_progress(
+                reporter = NonBlockingProgressReporter(min_interval=4.0)
+                upload_started_at = time.time()
+                task_ref = self.active_tasks.get(task_id) or self.completed_tasks.get(task_id)
+
+                if task_ref is not None:
+                    task_ref["progress"] = {
+                        "pct": 100,
+                        "speed": "",
+                        "eta": "",
+                        "downloaded": "",
+                        "peers": "",
+                        "seeds": str(seeds),
+                        "size": size,
+                        "status_text": f"📤 <b>Uploading to Telegram Vault ({config.UPLOAD_SESSIONS}x parallel):</b>\n<code>{html.escape(part_name)}{html.escape(part_label)}</code> ({format_size(part_size)})...",
+                        "phase": "uploading",
+                        "elapsed": _format_elapsed(time.time() - upload_started_at),
+                        "updated_at": time.time()
+                    }
+
+                reporter.dispatch(
+                    send_telegram_progress,
                     config.BOT_TOKEN, chat_id, message_id,
                     title=title, size=size, seeds=seeds, magnet=magnet,
                     pct=100,
@@ -646,31 +667,62 @@ class VMLeechManager:
                     download_url=primary_download_url,
                     task_id=task_id,
                     phase="uploading",
-                    status_text=f"📤 <b>Uploading to Telegram Vault:</b>\n<code>{html.escape(part_name)}{html.escape(part_label)}</code> ({format_size(part_size)})..."
+                    status_text=f"📤 <b>Uploading to Telegram Vault ({config.UPLOAD_SESSIONS}x parallel):</b>\n<code>{html.escape(part_name)}{html.escape(part_label)}</code> ({format_size(part_size)})...",
+                    force=True
                 )
-                last_up_update = [0.0]
 
                 def upload_progress(current, total):
                     now = time.time()
-                    if now - last_up_update[0] >= 5.0 or current == total:
-                        last_up_update[0] = now
-                        pct_up = int(current * 100 / total) if total else 0
-                        bar_up = make_progress_bar(pct_up)
-                        send_telegram_progress(
-                            config.BOT_TOKEN, chat_id, message_id,
-                            title=title, size=size, seeds=seeds, magnet=magnet,
-                            pct=100,
-                            stream_url=primary_stream_url,
-                            download_url=primary_download_url,
-                            task_id=task_id,
-                            phase="uploading",
-                            status_text=f"📤 <b>Uploading to Telegram Vault:</b>\n<code>[{bar_up}] {pct_up}%</code> ({format_size(current)} / {format_size(total)})\n<code>{html.escape(part_name)}{html.escape(part_label)}</code>"
-                        )
+                    elapsed_s = max(0.05, now - upload_started_at)
+                    speed_bps = current / elapsed_s
+                    speed_str = format_size(int(speed_bps))
+                    remaining = max(0, total - current)
+                    eta_str = _format_elapsed(remaining / speed_bps) if speed_bps > 0 else "—"
+                    pct_up = int(current * 100 / total) if total else 0
+                    bar_up = make_progress_bar(pct_up)
+                    status_html = (
+                        f"📤 <b>Uploading to Telegram Vault ({config.UPLOAD_SESSIONS}x parallel):</b>\n"
+                        f"<code>[{bar_up}] {pct_up}%</code> ({format_size(current)} / {format_size(total)})\n"
+                        f"🚀 <code>{html.escape(speed_str)}/s</code> • ⏳ ETA: <code>{html.escape(eta_str)}</code>\n"
+                        f"<code>{html.escape(part_name)}{html.escape(part_label)}</code>"
+                    )
+                    if task_ref is not None:
+                        task_ref["progress"] = {
+                            "pct": 100,
+                            "speed": speed_str,
+                            "eta": eta_str,
+                            "downloaded": f"{format_size(current)} / {format_size(total)}",
+                            "peers": "",
+                            "seeds": str(seeds),
+                            "size": size,
+                            "status_text": status_html,
+                            "phase": "uploading",
+                            "elapsed": _format_elapsed(elapsed_s),
+                            "updated_at": now
+                        }
+                    reporter.dispatch(
+                        send_telegram_progress,
+                        config.BOT_TOKEN, chat_id, message_id,
+                        title=title, size=size, seeds=seeds, magnet=magnet,
+                        pct=100,
+                        stream_url=primary_stream_url,
+                        download_url=primary_download_url,
+                        task_id=task_id,
+                        phase="uploading",
+                        elapsed=_format_elapsed(elapsed_s),
+                        status_text=status_html,
+                        force=(current >= total)
+                    )
 
-                uploaded = await bot.send_document(
+                uploaded = await fast_send_document(
+                    client=bot,
                     chat_id=config.LOG_CHANNEL_ID,
-                    document=part_path,
+                    file_path=part_path,
                     caption=f"🎬 {part_name}{part_label}" if is_video else f"📦 {part_name}{part_label}",
+                    mime_type=mime_type,
+                    file_name=part_name,
+                    num_sessions=config.UPLOAD_SESSIONS,
+                    workers_per_session=2,
                     progress=upload_progress
                 )
                 media = uploaded.video or uploaded.document

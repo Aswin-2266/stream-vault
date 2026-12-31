@@ -1,6 +1,7 @@
 import os
 import re
 import base64
+import hashlib
 import requests
 import subprocess
 import shutil
@@ -231,6 +232,109 @@ def parse_magnet(magnet: str) -> dict | None:
         "quality": detect_resolution(title),
         "source": "Direct Magnet"
     }
+
+def _bdecode_next(data: bytes, idx: int):
+    """Minimal bencode decoder that also tracks raw byte spans for exact info-hash calculation."""
+    token = data[idx:idx + 1]
+    if token == b"i":
+        end = data.index(b"e", idx + 1)
+        return int(data[idx + 1:end]), end + 1
+    if token == b"l":
+        idx += 1
+        items = []
+        while data[idx:idx + 1] != b"e":
+            val, idx = _bdecode_next(data, idx)
+            items.append(val)
+        return items, idx + 1
+    if token == b"d":
+        idx += 1
+        mapping = {}
+        while data[idx:idx + 1] != b"e":
+            key_raw, idx = _bdecode_next(data, idx)
+            val_start = idx
+            val, idx = _bdecode_next(data, idx)
+            if isinstance(key_raw, bytes):
+                key = key_raw.decode("utf-8", errors="replace")
+            else:
+                key = str(key_raw)
+            mapping[key] = (val, val_start, idx)
+        return mapping, idx + 1
+    colon = data.index(b":", idx)
+    length = int(data[idx:colon])
+    start = colon + 1
+    end = start + length
+    if end > len(data):
+        raise ValueError("Truncated bencode string")
+    return data[start:end], end
+
+def parse_torrent_file(file_path: str) -> dict | None:
+    """
+    Parses a .torrent file using pure-Python bencode decoding to extract its exact
+    SHA-1 info_hash, display name, total payload size, trackers, and enriched magnet URI.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            raw_data = f.read()
+        root, _ = _bdecode_next(raw_data, 0)
+        if not isinstance(root, dict) or "info" not in root:
+            return None
+
+        info_dict, info_start, info_end = root["info"]
+        if not isinstance(info_dict, dict):
+            return None
+
+        info_hash = hashlib.sha1(raw_data[info_start:info_end]).hexdigest().upper()
+
+        name_entry = info_dict.get("name.utf-8") or info_dict.get("name")
+        if name_entry and isinstance(name_entry[0], bytes):
+            title = name_entry[0].decode("utf-8", errors="replace").strip()
+        else:
+            title = os.path.splitext(os.path.basename(file_path))[0]
+
+        total_bytes = 0
+        if "length" in info_dict and isinstance(info_dict["length"][0], int):
+            total_bytes = info_dict["length"][0]
+        elif "files" in info_dict and isinstance(info_dict["files"][0], list):
+            for entry in info_dict["files"][0]:
+                if isinstance(entry, dict) and "length" in entry and isinstance(entry["length"][0], int):
+                    total_bytes += entry["length"][0]
+
+        trackers: list[str] = []
+        seen_tr = set()
+        if "announce" in root and isinstance(root["announce"][0], bytes):
+            tr = root["announce"][0].decode("utf-8", errors="replace").strip()
+            if tr and tr.lower() not in seen_tr:
+                seen_tr.add(tr.lower())
+                trackers.append(tr)
+        if "announce-list" in root and isinstance(root["announce-list"][0], list):
+            for tier in root["announce-list"][0]:
+                if isinstance(tier, list):
+                    for item in tier:
+                        if isinstance(item, bytes):
+                            tr = item.decode("utf-8", errors="replace").strip()
+                            if tr and tr.lower() not in seen_tr:
+                                seen_tr.add(tr.lower())
+                                trackers.append(tr)
+
+        parts = [f"xt=urn:btih:{info_hash}", f"dn={urllib.parse.quote_plus(title)}"]
+        for tr in trackers:
+            parts.append(f"tr={urllib.parse.quote(tr, safe='')}")
+        base_magnet = f"magnet:?{'&'.join(parts)}"
+        enriched_magnet = enrich_magnet(base_magnet)
+
+        return {
+            "hash": info_hash,
+            "title": title,
+            "magnet": enriched_magnet,
+            "trackers": trackers,
+            "size": format_size(total_bytes) if total_bytes > 0 else "Detecting...",
+            "seeds": 0,
+            "languages": detect_audio_languages(title),
+            "quality": detect_resolution(title),
+            "source": ".torrent File"
+        }
+    except Exception:
+        return None
 
 def detect_audio_languages(title: str) -> str:
     """Detects audio languages present in release title and returns clean string"""

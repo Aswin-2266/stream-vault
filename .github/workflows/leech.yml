@@ -25,6 +25,10 @@ on:
         description: 'Telegram Message ID to edit progress'
         required: false
         default: '0'
+      allow_any_type:
+        description: 'Allow non-video files (true/false)'
+        required: false
+        default: 'true'
 
 jobs:
   leech:
@@ -49,7 +53,7 @@ jobs:
       - name: Install Python Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install hydrogram tgcrypto cryptg motor certifi requests
+          pip install hydrogram tgcrypto cryptg cryptography motor certifi requests
 
       - name: Run Cloud Leech Worker
         env:
@@ -59,13 +63,23 @@ jobs:
           LOG_CHANNEL_ID: ${{ secrets.LOG_CHANNEL_ID }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
+          LEECH_MAGNET: ${{ github.event.client_payload.magnet || github.event.inputs.magnet }}
+          LEECH_TITLE: ${{ github.event.client_payload.title || github.event.inputs.title }}
+          LEECH_USER_ID: ${{ github.event.client_payload.user_id || github.event.inputs.user_id }}
+          LEECH_TASK_ID: ${{ github.event.client_payload.task_id || '' }}
+          LEECH_CHAT_ID: ${{ github.event.client_payload.chat_id || github.event.inputs.chat_id || '0' }}
+          LEECH_MESSAGE_ID: ${{ github.event.client_payload.message_id || github.event.inputs.message_id || '0' }}
+          LEECH_SIZE: ${{ github.event.client_payload.size || '' }}
+          LEECH_SEEDS: ${{ github.event.client_payload.seeds || '0' }}
+          LEECH_ALLOW_ANY: ${{ github.event.client_payload.allow_any_type || github.event.inputs.allow_any_type || 'false' }}
         run: |
           python scripts/cloud_leech.py \
-            --magnet "${{ github.event.client_payload.magnet || github.event.inputs.magnet }}" \
-            --title "${{ github.event.client_payload.title || github.event.inputs.title }}" \
-            --user_id "${{ github.event.client_payload.user_id || github.event.inputs.user_id }}" \
-            --task_id "${{ github.event.client_payload.task_id || '' }}" \
-            --chat_id "${{ github.event.client_payload.chat_id || github.event.inputs.chat_id || '' }}" \
-            --message_id "${{ github.event.client_payload.message_id || github.event.inputs.message_id || '' }}" \
-            --size "${{ github.event.client_payload.size || '' }}" \
-            --seeds "${{ github.event.client_payload.seeds || '0' }}"
+            --magnet "$LEECH_MAGNET" \
+            --title "$LEECH_TITLE" \
+            --user_id "$LEECH_USER_ID" \
+            --task_id "$LEECH_TASK_ID" \
+            --chat_id "$LEECH_CHAT_ID" \
+            --message_id "$LEECH_MESSAGE_ID" \
+            --size "$LEECH_SIZE" \
+            --seeds "$LEECH_SEEDS" \
+            --allow_any_type "$LEECH_ALLOW_ANY"

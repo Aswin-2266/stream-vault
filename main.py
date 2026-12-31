@@ -2,6 +2,13 @@ import asyncio
 import logging
 from bot.utils.crypto_patch import apply_crypto_patch
 
+# Install uvloop on Linux for lower asyncio/MTProto overhead when available
+try:
+    import uvloop  # type: ignore
+    uvloop.install()
+except ImportError:
+    pass
+
 # Apply cryptg acceleration before importing Hydrogram components
 apply_crypto_patch()
 
@@ -38,6 +45,8 @@ async def main():
         api_id=config.API_ID,
         api_hash=config.API_HASH,
         bot_token=config.BOT_TOKEN,
+        workers=8,
+        max_concurrent_transmissions=4,
         plugins=dict(root="bot.handlers")
     )
 

@@ -21,7 +21,8 @@ from bot.utils.torrent import (
     get_cached_torrent,
     cache_torrent,
     extract_magnets,
-    parse_magnet
+    parse_magnet,
+    parse_torrent_file
 )
 from bot.utils.vm_leech import vm_leech_manager, send_telegram_progress, _format_elapsed
 
@@ -29,6 +30,9 @@ logger = logging.getLogger("LeechHandler")
 
 # Users waiting to paste a magnet link or send a .torrent after running /leech
 PENDING_LEECH_INPUT: set[int] = set()
+
+# Pending engine choices (Oracle VM vs GitHub Actions) keyed by task_id
+PENDING_DIRECT_SELECTIONS: dict[str, dict] = {}
 
 def get_torrent_item(data_str: str) -> dict | None:
     """Helper to retrieve torrent metadata by hash or query index"""
@@ -59,8 +63,49 @@ def _build_direct_leech_markup(task_id: str, info_hash: str = "", save_to_vault:
         rows.append([InlineKeyboardButton("📋 Copy Magnet Link", callback_data=f"copy_mag_{info_hash}")])
     return InlineKeyboardMarkup(rows)
 
-async def start_direct_magnet_leech(client: Client, message: Message, raw_magnet: str):
-    """Parses, enriches, deduplicates, and immediately queues a pasted magnet on Oracle VM."""
+def _build_engine_choice_markup(task_id: str, info_hash: str = "", has_magnet: bool = True) -> InlineKeyboardMarkup:
+    engine_row = [InlineKeyboardButton("⚡ Oracle VM", callback_data=f"dl_vm_{task_id}")]
+    if has_magnet:
+        engine_row.append(InlineKeyboardButton("☁️ GitHub Actions", callback_data=f"dl_gh_{task_id}"))
+    rows = [engine_row]
+    if info_hash and has_magnet:
+        rows.append([InlineKeyboardButton("📋 Copy Magnet Link", callback_data=f"copy_mag_{info_hash}")])
+    rows.append([InlineKeyboardButton("✖️ Cancel", callback_data=f"dl_dismiss_{task_id}")])
+    return InlineKeyboardMarkup(rows)
+
+def _format_engine_choice_text(selection: dict) -> str:
+    title = selection.get("title", "Torrent")
+    size = selection.get("size", "Detecting...")
+    source_label = "Direct Magnet" if selection.get("source_type") == "magnet" else ".torrent File"
+    languages = selection.get("languages", "Original Audio")
+    quality = selection.get("quality", "HD")
+    info_hash = selection.get("info_hash", "")
+    has_magnet = bool(selection.get("magnet"))
+
+    hash_line = f"🔑 **Hash:** `{info_hash[:16]}...`\n" if info_hash else ""
+    gh_note = (
+        "• **☁️ GitHub Actions:** Azure runner (~80–120 MB/s), fast Telegram Vault upload (~15–30s boot)."
+        if (has_magnet and config.GH_TOKEN)
+        else (
+            "• **☁️ GitHub Actions:** Unavailable (`GH_TOKEN` not configured)."
+            if has_magnet
+            else "• **☁️ GitHub Actions:** Unavailable (could not decode magnet from `.torrent`)."
+        )
+    )
+
+    return (
+        f"🧭 **Choose Download Path**\n\n"
+        f"🎬 **Title:** `{title}`\n"
+        f"📦 **Size:** `{size}` • **Source:** `{source_label}`\n"
+        f"🔊 **Audio:** `{languages}` • `{quality}`\n"
+        f"{hash_line}\n"
+        f"• **⚡ Oracle VM (Micro):** Instant direct link (port `7860`, ≤6 MB/s cap), Vault **OFF** by default.\n"
+        f"{gh_note}\n\n"
+        f"📱 *Mobile Hotspot Data Used:* **0 MB**"
+    )
+
+async def prompt_direct_magnet_choice(client: Client, message: Message, raw_magnet: str):
+    """Parses magnet and asks user to pick Oracle VM or GitHub Actions before downloading."""
     parsed = parse_magnet(raw_magnet)
     if not parsed:
         await message.reply_text(
@@ -70,66 +115,181 @@ async def start_direct_magnet_leech(client: Client, message: Message, raw_magnet
         return
 
     info_hash = parsed["hash"]
-    title = parsed["title"]
-    magnet = parsed["magnet"]
-    languages = parsed.get("languages", "Original Audio")
     task_id = info_hash
 
     dup_state = vm_leech_manager.is_duplicate(task_id)
     if dup_state:
         await message.reply_text(
-            f"⚠️ **Already {dup_state.title()}!**\n\n"
-            f"🎬 **Title:** `{title}`\n"
+            f"⚠️ **Already {dup_state.title()} on Oracle VM!**\n\n"
+            f"🎬 **Title:** `{parsed['title']}`\n"
             f"🔑 **Hash:** `{info_hash[:16]}...`\n"
             f"This torrent is already running or queued on Oracle Cloud VM."
         )
         return
 
-    # Save into TORRENT_CACHE so [Copy Magnet Link] works seamlessly
     cache_torrent(parsed)
+    selection = {
+        "task_id": task_id,
+        "info_hash": info_hash,
+        "title": parsed["title"],
+        "magnet": parsed["magnet"],
+        "torrent_file_path": "",
+        "source_type": "magnet",
+        "size": parsed.get("size", "Detecting..."),
+        "seeds": parsed.get("seeds", 0),
+        "languages": parsed.get("languages", "Original Audio"),
+        "quality": parsed.get("quality", "HD"),
+        "allow_any_type": True,
+        "user_id": message.from_user.id
+    }
+    PENDING_DIRECT_SELECTIONS[task_id] = selection
 
-    # Default OFF for direct pasted magnets (user can toggle ON during download)
+    await message.reply_text(
+        _format_engine_choice_text(selection),
+        reply_markup=_build_engine_choice_markup(task_id=task_id, info_hash=info_hash, has_magnet=True),
+        disable_web_page_preview=True
+    )
+
+async def start_vm_leech_from_selection(callback: CallbackQuery, selection: dict):
+    task_id = selection["task_id"]
+    title = selection["title"]
+    magnet = selection.get("magnet", "")
+    info_hash = selection.get("info_hash", "") if magnet else ""
+    size = selection.get("size", "Detecting...")
+    seeds = selection.get("seeds", 0)
+    languages = selection.get("languages", "Original Audio")
+    source_type = selection.get("source_type", "magnet")
+    torrent_file_path = selection.get("torrent_file_path", "")
+
+    dup_state = vm_leech_manager.is_duplicate(task_id)
+    if dup_state:
+        await callback.message.edit_text(
+            f"⚠️ `{title}` is already **{dup_state}** on Oracle Cloud VM."
+        )
+        return
+
     save_to_vault = False
-    status_msg = await message.reply_text("⏳ Starting download on Oracle Cloud VM...")
-
     task_data = {
         "task_id": task_id,
         "title": title,
         "magnet": magnet,
-        "size": "Detecting...",
-        "seeds": 0,
-        "source_type": "magnet",
+        "torrent_file_path": torrent_file_path,
+        "source_type": source_type,
+        "size": size,
+        "seeds": seeds,
         "save_to_vault": save_to_vault,
-        "allow_any_type": True,
-        "user_id": message.from_user.id,
-        "chat_id": status_msg.chat.id,
-        "message_id": status_msg.id
+        "allow_any_type": bool(selection.get("allow_any_type", True)),
+        "user_id": callback.from_user.id,
+        "chat_id": callback.message.chat.id,
+        "message_id": callback.message.id
     }
 
     enqueue_info = vm_leech_manager.enqueue(task_data)
     status_label = enqueue_info["status"]
+    header = "⚡ **Oracle Cloud Native Leech (.torrent)**" if source_type == "torrent_file" else "⚡ **Oracle Cloud Native Leech**"
 
     init_text = (
-        f"⚡ **Oracle Cloud Native Leech**\n\n"
+        f"{header}\n\n"
         f"🎬 **Title:** `{title}`\n"
-        f"📦 **Size:** `Detecting...` • 🌱 **Seeds:** `0` • **Vault:** OFF\n"
+        f"📦 **Size:** `{size}` • 🌱 **Seeds:** `{seeds}` • **Vault:** OFF\n"
         f"🔊 **Audio:** `{languages}`\n\n"
         f"🚀 **Live Leech Status:**\n"
         f"`[░░░░░░░░░░░░░░] 0%` • {status_label}...\n"
-        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Unblocked P2P\n"
+        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Micro (~50 Mbps cap)\n"
         f"📱 **Mobile Hotspot Data Used:** **0 MB**"
     )
-    await status_msg.edit_text(
+    await callback.message.edit_text(
         init_text,
         reply_markup=_build_direct_leech_markup(task_id=task_id, info_hash=info_hash, save_to_vault=save_to_vault),
         disable_web_page_preview=True
     )
 
+async def dispatch_github_leech(
+    status_msg: Message,
+    magnet: str,
+    title: str,
+    size: str,
+    seeds: str,
+    languages: str,
+    info_hash: str,
+    user_id: int,
+    allow_any_type: bool = True
+):
+    """Shared GitHub Actions Azure runner dispatcher for direct and search leeches."""
+    if not config.GH_TOKEN:
+        await status_msg.edit_text(
+            "⚠️ **GitHub Actions Token Not Configured:**\n"
+            "Please add `GH_TOKEN` in your `.env` or choose the **Oracle VM** option."
+        )
+        return
+
+    if not magnet:
+        await status_msg.edit_text(
+            "⚠️ **Cannot Dispatch to GitHub Actions:**\n"
+            "No magnet URI available for this `.torrent` file. Please choose **Oracle VM**."
+        )
+        return
+
+    buttons = [[InlineKeyboardButton("📋 Copy Magnet Link", callback_data=f"copy_mag_{info_hash}")]] if info_hash else []
+    markup = InlineKeyboardMarkup(buttons) if buttons else None
+
+    init_text = (
+        f"☁️ **GitHub Actions Cloud Leech**\n\n"
+        f"🎬 **Title:** `{title}`\n"
+        f"📦 **Size:** `{size}` • 🌱 **Seeds:** `{seeds}`\n"
+        f"🔊 **Audio:** `{languages}`\n\n"
+        f"🚀 **Cloud Leech Status:**\n"
+        f"`[░░░░░░░░░░░░░░] 0%` • Dispatching Azure Cloud Runner...\n"
+        f"📱 **Mobile Hotspot Data Used:** **0 MB**"
+    )
+    await status_msg.edit_text(init_text, reply_markup=markup, disable_web_page_preview=True)
+
+    try:
+        gh_url = f"https://api.github.com/repos/{config.GITHUB_REPO}/dispatches"
+        headers = {
+            "Authorization": f"Bearer {config.GH_TOKEN}",
+            "Accept": "application/vnd.github.v3+json"
+        }
+        payload = {
+            "event_type": "leech_torrent",
+            "client_payload": {
+                "magnet": magnet,
+                "title": title,
+                "size": str(size),
+                "seeds": str(seeds),
+                "user_id": user_id,
+                "chat_id": status_msg.chat.id,
+                "message_id": status_msg.id,
+                "allow_any_type": "true" if allow_any_type else "false"
+            }
+        }
+        res = await asyncio.to_thread(requests.post, gh_url, json=payload, headers=headers, timeout=10)
+        if res.status_code in [200, 204]:
+            confirm_text = (
+                f"☁️ **GitHub Actions Cloud Leech**\n\n"
+                f"🎬 **Title:** `{title}`\n"
+                f"📦 **Size:** `{size}` • 🌱 **Seeds:** `{seeds}`\n"
+                f"🔊 **Audio:** `{languages}`\n\n"
+                f"🚀 **Cloud Leech Dispatched to GitHub Actions!**\n"
+                f"⚡ **Speed:** ~80-120 MB/s (Azure Cloud Runner)\n"
+                f"📱 **Mobile Hotspot Data Used:** **0 MB**\n\n"
+                f"⏳ Booting runner (~15–30s). Live progress updates will appear here:"
+            )
+            await status_msg.edit_text(confirm_text, reply_markup=markup, disable_web_page_preview=True)
+        else:
+            await status_msg.edit_text(
+                f"⚠️ GitHub Dispatch failed (Status `{res.status_code}`). Please try **Oracle VM**."
+            )
+    except Exception as e:
+        await status_msg.edit_text(
+            f"⚠️ Cloud dispatch error: `{e}`. Please try **Oracle VM**."
+        )
+
 @Client.on_message(filters.command("leech") & filters.private, group=-1)
 async def leech_command_handler(client: Client, message: Message):
     """
     /leech — Prompts with ForceReply to wait for a pasted magnet link or .torrent file.
-    /leech <magnet> — Starts leeching immediately on Oracle Cloud VM.
+    /leech <magnet> — Prompts to choose Oracle VM or GitHub Actions immediately.
     """
     if not is_authorized(message.from_user.id):
         await message.reply_text("⛔ Unauthorized.")
@@ -141,16 +301,15 @@ async def leech_command_handler(client: Client, message: Message):
     if magnets:
         PENDING_LEECH_INPUT.discard(message.from_user.id)
         for mag in magnets[:3]:
-            await start_direct_magnet_leech(client, message, mag)
+            await prompt_direct_magnet_choice(client, message, mag)
         message.stop_propagation()
         return
 
     PENDING_LEECH_INPUT.add(message.from_user.id)
     await message.reply_text(
         "🧲 **Send Magnet Link or `.torrent` File**\n\n"
-        "Paste your `magnet:?xt=urn:btih:...` link below (or upload a `.torrent` file) "
-        "to start downloading immediately on Oracle Cloud VM.\n\n"
-        "• Default mode: **Direct Link Only** (toggle **Save to Vault** on the progress card if you want a Telegram backup).\n"
+        "Paste your `magnet:?xt=urn:btih:...` link below (or upload a `.torrent` file).\n"
+        "You'll be asked whether to download via **⚡ Oracle VM** or **☁️ GitHub Actions**.\n\n"
         "• Send `/cancel` to exit waiting mode.",
         reply_markup=ForceReply(selective=True, placeholder="magnet:?xt=urn:btih:...")
     )
@@ -177,7 +336,6 @@ async def direct_magnet_interceptor(client: Client, message: Message):
 
     text = (message.text or "").strip()
     if text.startswith("/"):
-        # Clear pending wait if user runs another command (except /leech & /cancel handled above)
         PENDING_LEECH_INPUT.discard(message.from_user.id)
         return
 
@@ -185,9 +343,9 @@ async def direct_magnet_interceptor(client: Client, message: Message):
     if magnets:
         PENDING_LEECH_INPUT.discard(message.from_user.id)
         for mag in magnets[:3]:
-            await start_direct_magnet_leech(client, message, mag)
+            await prompt_direct_magnet_choice(client, message, mag)
         if len(magnets) > 3:
-            await message.reply_text(f"ℹ️ Queued the first 3 of {len(magnets)} magnet links to protect VM resources.")
+            await message.reply_text(f"ℹ️ Prepared the first 3 of {len(magnets)} magnet links.")
         message.stop_propagation()
         return
 
@@ -201,7 +359,7 @@ async def direct_magnet_interceptor(client: Client, message: Message):
 
 @Client.on_message(filters.document & filters.private, group=-1)
 async def torrent_file_handler(client: Client, message: Message):
-    """Handles uploaded .torrent files and immediately starts leeching on Oracle Cloud VM."""
+    """Saves uploaded .torrent, decodes metadata/magnet if possible, and prompts engine choice."""
     doc = message.document
     if not doc:
         return
@@ -217,16 +375,16 @@ async def torrent_file_handler(client: Client, message: Message):
         return
 
     PENDING_LEECH_INPUT.discard(message.from_user.id)
-    title = file_name[:-8] if file_name.lower().endswith(".torrent") else (file_name or "Torrent File")
+    fallback_title = file_name[:-8] if file_name.lower().endswith(".torrent") else (file_name or "Torrent File")
     task_id = hashlib.md5(f"{doc.file_unique_id}_{file_name}".encode()).hexdigest()[:16].upper()
 
     dup_state = vm_leech_manager.is_duplicate(task_id)
     if dup_state:
-        await message.reply_text(f"⚠️ This `.torrent` (`{title}`) is already **{dup_state}** on Oracle Cloud VM.")
+        await message.reply_text(f"⚠️ This `.torrent` (`{fallback_title}`) is already **{dup_state}** on Oracle Cloud VM.")
         message.stop_propagation()
         return
 
-    status_msg = await message.reply_text("⏳ Downloading `.torrent` metadata and starting Oracle VM leech...")
+    status_msg = await message.reply_text("⏳ Reading `.torrent` metadata...")
     torrents_dir = os.path.join(config.DOWNLOAD_DIR, "torrents")
     os.makedirs(torrents_dir, exist_ok=True)
     local_torrent_path = os.path.join(torrents_dir, f"{task_id}.torrent")
@@ -240,40 +398,115 @@ async def torrent_file_handler(client: Client, message: Message):
         message.stop_propagation()
         return
 
-    save_to_vault = False
-    task_data = {
+    parsed = parse_torrent_file(downloaded_path)
+    if parsed:
+        info_hash = parsed["hash"]
+        magnet = parsed["magnet"]
+        title = parsed["title"] or fallback_title
+        size = parsed.get("size", "Detecting...")
+        languages = parsed.get("languages", "Original Audio")
+        quality = parsed.get("quality", "HD")
+        cache_torrent(parsed)
+    else:
+        info_hash = ""
+        magnet = ""
+        title = fallback_title
+        size = "Detecting..."
+        languages = "Original Audio"
+        quality = "HD"
+
+    selection = {
         "task_id": task_id,
+        "info_hash": info_hash,
         "title": title,
-        "magnet": "",
+        "magnet": magnet,
         "torrent_file_path": downloaded_path,
         "source_type": "torrent_file",
-        "size": "Detecting...",
+        "size": size,
         "seeds": 0,
-        "save_to_vault": save_to_vault,
+        "languages": languages,
+        "quality": quality,
         "allow_any_type": True,
-        "user_id": message.from_user.id,
-        "chat_id": status_msg.chat.id,
-        "message_id": status_msg.id
+        "user_id": message.from_user.id
     }
+    PENDING_DIRECT_SELECTIONS[task_id] = selection
 
-    enqueue_info = vm_leech_manager.enqueue(task_data)
-    status_label = enqueue_info["status"]
-
-    init_text = (
-        f"⚡ **Oracle Cloud Native Leech (.torrent)**\n\n"
-        f"🎬 **Title:** `{title}`\n"
-        f"📦 **Size:** `Detecting...` • 🌱 **Seeds:** `0` • **Vault:** OFF\n\n"
-        f"🚀 **Live Leech Status:**\n"
-        f"`[░░░░░░░░░░░░░░] 0%` • {status_label}...\n"
-        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Unblocked P2P\n"
-        f"📱 **Mobile Hotspot Data Used:** **0 MB**"
-    )
     await status_msg.edit_text(
-        init_text,
-        reply_markup=_build_direct_leech_markup(task_id=task_id, info_hash="", save_to_vault=save_to_vault),
+        _format_engine_choice_text(selection),
+        reply_markup=_build_engine_choice_markup(
+            task_id=task_id,
+            info_hash=info_hash,
+            has_magnet=bool(magnet)
+        ),
         disable_web_page_preview=True
     )
     message.stop_propagation()
+
+@Client.on_callback_query(filters.regex(r"^dl_vm_"))
+async def direct_choose_vm_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+
+    task_id = callback.data.replace("dl_vm_", "", 1)
+    selection = PENDING_DIRECT_SELECTIONS.pop(task_id, None)
+    if not selection:
+        await callback.answer("Selection expired. Please paste the magnet link again.", show_alert=True)
+        return
+
+    await callback.answer("Starting on Oracle VM...")
+    await start_vm_leech_from_selection(callback, selection)
+
+@Client.on_callback_query(filters.regex(r"^dl_gh_"))
+async def direct_choose_gh_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+
+    task_id = callback.data.replace("dl_gh_", "", 1)
+    selection = PENDING_DIRECT_SELECTIONS.pop(task_id, None)
+    if not selection:
+        await callback.answer("Selection expired. Please paste the magnet link again.", show_alert=True)
+        return
+
+    # Clean up local .torrent file since GitHub Actions will use the decoded magnet
+    torrent_path = selection.get("torrent_file_path", "")
+    if torrent_path and os.path.isfile(torrent_path):
+        try:
+            os.remove(torrent_path)
+        except Exception:
+            pass
+
+    await callback.answer("Dispatching to GitHub Actions...")
+    await dispatch_github_leech(
+        status_msg=callback.message,
+        magnet=selection.get("magnet", ""),
+        title=selection.get("title", "Torrent"),
+        size=selection.get("size", "Detecting..."),
+        seeds=str(selection.get("seeds", 0)),
+        languages=selection.get("languages", "Original Audio"),
+        info_hash=selection.get("info_hash", ""),
+        user_id=callback.from_user.id,
+        allow_any_type=bool(selection.get("allow_any_type", True))
+    )
+
+@Client.on_callback_query(filters.regex(r"^dl_dismiss_"))
+async def direct_dismiss_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+
+    task_id = callback.data.replace("dl_dismiss_", "", 1)
+    selection = PENDING_DIRECT_SELECTIONS.pop(task_id, None)
+    if selection:
+        torrent_path = selection.get("torrent_file_path", "")
+        if torrent_path and os.path.isfile(torrent_path):
+            try:
+                os.remove(torrent_path)
+            except Exception:
+                pass
+    await callback.answer("Cancelled.")
+    await callback.message.edit_text("✖️ Download cancelled.")
 
 @Client.on_callback_query(filters.regex(r"^tog_vlt_"))
 async def toggle_vault_callback(client: Client, callback: CallbackQuery):
@@ -313,7 +546,7 @@ async def refresh_leech_callback(client: Client, callback: CallbackQuery):
         await callback.answer("Task session expired or no longer active.", show_alert=True)
         return
 
-    if task_id in vm_leech_manager.completed_tasks and task_id not in vm_leech_manager.active_tasks:
+    if task_id in vm_leech_manager.completed_tasks and task_id not in vm_leech_manager.active_tasks and (task.get("progress") or {}).get("phase") != "uploading":
         await callback.answer("Download already complete!")
         await asyncio.to_thread(
             send_telegram_progress,
@@ -383,7 +616,8 @@ async def cancel_leech_callback(client: Client, callback: CallbackQuery):
         return
 
     await callback.answer("Cancelling download...")
-    send_telegram_progress(
+    await asyncio.to_thread(
+        send_telegram_progress,
         config.BOT_TOKEN,
         callback.message.chat.id,
         callback.message.id,
@@ -431,7 +665,8 @@ async def delete_local_callback(client: Client, callback: CallbackQuery):
             if record.get("vault_uploaded")
             else "Note: Not backed up to Telegram Vault — direct link is now offline."
         )
-        send_telegram_progress(
+        await asyncio.to_thread(
+            send_telegram_progress,
             config.BOT_TOKEN,
             callback.message.chat.id,
             callback.message.id,
@@ -450,9 +685,8 @@ async def delete_local_callback(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^leech_vm_"))
 async def leech_vm_callback_handler(client: Client, callback: CallbackQuery):
     """
-    Native Oracle VM Cloud Leech:
-    Downloads torrent on the Oracle Always Free VM with unblocked P2P ports,
-    providing direct connections to Indian home seeders (Jio/Airtel CGNAT).
+    Native Oracle VM Cloud Leech (from search results):
+    Downloads torrent on the Oracle Always Free VM with unblocked P2P ports.
     """
     if not is_authorized(callback.from_user.id):
         await callback.answer("⛔ Unauthorized.", show_alert=True)
@@ -503,7 +737,7 @@ async def leech_vm_callback_handler(client: Client, callback: CallbackQuery):
         f"🔊 **Audio:** `{languages}`\n\n"
         f"🚀 **Live Leech Status:**\n"
         f"`[░░░░░░░░░░░░░░] 0%` • {status_label}...\n"
-        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Unblocked P2P\n"
+        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Micro (~50 Mbps cap)\n"
         f"📱 **Mobile Hotspot Data Used:** **0 MB**"
     )
     markup = _build_direct_leech_markup(task_id=info_hash, info_hash=info_hash, save_to_vault=True)
@@ -512,7 +746,7 @@ async def leech_vm_callback_handler(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^leech_gh_"))
 async def leech_gh_callback_handler(client: Client, callback: CallbackQuery):
     """
-    GitHub Actions Cloud Leech:
+    GitHub Actions Cloud Leech (from search results):
     Dispatches a dedicated cloud runner in Microsoft Azure datacenter.
     """
     if not is_authorized(callback.from_user.id):
@@ -529,68 +763,17 @@ async def leech_gh_callback_handler(client: Client, callback: CallbackQuery):
         await status_msg.edit_text("❌ Selected torrent session has expired or is no longer available. Please search again.")
         return
 
-    title = item["title"]
-    magnet = item["magnet"]
-    size = item.get("size", "N/A")
-    seeds = item.get("seeds", 0)
-    languages = item.get("languages", "Original Audio")
-
-    if not config.GH_TOKEN:
-        await status_msg.edit_text(
-            "⚠️ **GitHub Actions Token Not Configured:**\n"
-            "Please add `GH_TOKEN` in your `.env` or use the **Oracle VM Leech** option."
-        )
-        return
-
-    init_text = (
-        f"☁️ **GitHub Actions Cloud Leech**\n\n"
-        f"🎬 **Title:** `{title}`\n"
-        f"📦 **Size:** `{size}` • 🌱 **Seeds:** `{seeds}`\n"
-        f"🔊 **Audio:** `{languages}`\n\n"
-        f"🚀 **Cloud Leech Status:**\n"
-        f"`[░░░░░░░░░░░░░░] 0%` • Dispatching Azure Cloud Runner...\n"
-        f"📱 **Mobile Hotspot Data Used:** **0 MB**"
+    await dispatch_github_leech(
+        status_msg=status_msg,
+        magnet=item["magnet"],
+        title=item["title"],
+        size=item.get("size", "N/A"),
+        seeds=str(item.get("seeds", 0)),
+        languages=item.get("languages", "Original Audio"),
+        info_hash=info_hash,
+        user_id=callback.from_user.id,
+        allow_any_type=False
     )
-    markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📋 Copy Magnet Link", callback_data=f"copy_mag_{info_hash}")]
-    ])
-    await status_msg.edit_text(init_text, reply_markup=markup)
-
-    try:
-        gh_url = f"https://api.github.com/repos/{config.GITHUB_REPO}/dispatches"
-        headers = {
-            "Authorization": f"Bearer {config.GH_TOKEN}",
-            "Accept": "application/vnd.github.v3+json"
-        }
-        payload = {
-            "event_type": "leech_torrent",
-            "client_payload": {
-                "magnet": magnet,
-                "title": title,
-                "size": str(size),
-                "seeds": str(seeds),
-                "user_id": callback.from_user.id,
-                "chat_id": callback.message.chat.id,
-                "message_id": callback.message.id
-            }
-        }
-        res = requests.post(gh_url, json=payload, headers=headers, timeout=10)
-        if res.status_code in [200, 204]:
-            confirm_text = (
-                f"☁️ **GitHub Actions Cloud Leech**\n\n"
-                f"🎬 **Title:** `{title}`\n"
-                f"📦 **Size:** `{size}` • 🌱 **Seeds:** `{seeds}`\n"
-                f"🔊 **Audio:** `{languages}`\n\n"
-                f"🚀 **Cloud Leech Dispatched to GitHub Actions!**\n"
-                f"⚡ **Speed:** ~80-120 MB/s (Azure Cloud Runner)\n"
-                f"📱 **Mobile Hotspot Data Used:** **0 MB**\n\n"
-                f"⏳ Downloading in Microsoft Azure cloud. Live progress updates will appear below:"
-            )
-            await status_msg.edit_text(confirm_text, reply_markup=markup)
-        else:
-            await status_msg.edit_text(f"⚠️ GitHub Dispatch failed (Status `{res.status_code}`). Please try Oracle VM Leech.")
-    except Exception as e:
-        await status_msg.edit_text(f"⚠️ Cloud dispatch error: `{e}`. Please try Oracle VM Leech.")
 
 @Client.on_callback_query(filters.regex(r"^leech_([a-fA-F0-9]+)$"))
 async def legacy_leech_callback_handler(client: Client, callback: CallbackQuery):

@@ -1,17 +1,26 @@
 import os
 import re
+import time
 import shutil
+import hashlib
 import asyncio
+import threading
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 import config
 from bot.utils.torrent import (
     extract_magnets,
     enrich_magnet,
     parse_magnet,
+    parse_torrent_file,
     get_cached_torrent,
     cache_torrent,
     STANDARD_TRACKERS
+)
+from bot.utils.fast_upload import (
+    NonBlockingProgressReporter,
+    fast_send_document,
+    _extract_sent_message_id
 )
 from bot.utils.vm_leech import (
     VMLeechManager,
@@ -204,6 +213,107 @@ class TestSystemStats(unittest.TestCase):
         self.assertIn("GPU", msg)
         self.assertIn("Network I/O", msg)
         self.assertIn("Leech Queue", msg)
+
+
+class TestTorrentDecodeAndFastUpload(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = "test_torrent_fast_temp"
+        os.makedirs(self.test_dir, exist_ok=True)
+
+    def tearDown(self):
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_parse_torrent_file_exact_info_hash(self):
+        info_raw = b"d6:lengthi1048576e4:name16:Movie.1080p.Test12:piece lengthi16384e6:pieces20:01234567890123456789e"
+        expected_hash = hashlib.sha1(info_raw).hexdigest().upper()
+        tr1 = b"udp://custom.tracker:1337/announce"
+        tr2 = b"udp://backup.tracker:6969/announce"
+        torrent_bytes = (
+            b"d8:announce" + str(len(tr1)).encode() + b":" + tr1
+            + b"13:announce-listll" + str(len(tr2)).encode() + b":" + tr2 + b"ee"
+            + b"4:info" + info_raw + b"e"
+        )
+        tor_path = os.path.join(self.test_dir, "sample.torrent")
+        with open(tor_path, "wb") as f:
+            f.write(torrent_bytes)
+
+        parsed = parse_torrent_file(tor_path)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["hash"], expected_hash)
+        self.assertEqual(parsed["title"], "Movie.1080p.Test")
+        self.assertEqual(parsed["size"], "1.00 MB")
+        self.assertEqual(parsed["quality"], "1080p")
+        self.assertIn(tr1.decode(), parsed["trackers"])
+        self.assertIn(tr2.decode(), parsed["trackers"])
+        self.assertIn(f"urn:btih:{expected_hash}", parsed["magnet"])
+        # Ensure standard trackers were appended
+        self.assertIn("open.stealth.si", parsed["magnet"])
+
+    def test_non_blocking_progress_reporter(self):
+        reporter = NonBlockingProgressReporter(min_interval=5.0)
+        done = threading.Event()
+        calls = []
+
+        def slow_fn(val):
+            calls.append(val)
+            time.sleep(0.15)
+            done.set()
+
+        t0 = time.time()
+        started = reporter.dispatch(slow_fn, "first", force=True)
+        elapsed = time.time() - t0
+        self.assertTrue(started)
+        self.assertLess(elapsed, 0.05)  # Must return immediately without blocking
+
+        # Second overlapping call must be skipped while first is in flight
+        self.assertFalse(reporter.dispatch(slow_fn, "second", force=True))
+        self.assertTrue(done.wait(timeout=2.0))
+        self.assertEqual(calls, ["first"])
+
+        # Within min_interval, non-forced call is throttled
+        self.assertFalse(reporter.dispatch(slow_fn, "third", force=False))
+
+    def test_fast_send_document_small_file_fallback(self):
+        small_path = os.path.join(self.test_dir, "tiny.txt")
+        with open(small_path, "wb") as f:
+            f.write(b"hello world")
+
+        mock_client = MagicMock()
+        mock_msg = MagicMock()
+        mock_client.send_document = AsyncMock(return_value=mock_msg)
+
+        res = asyncio.run(
+            fast_send_document(
+                client=mock_client,
+                chat_id=12345,
+                file_path=small_path,
+                caption="hi",
+                num_sessions=4
+            )
+        )
+        self.assertIs(res, mock_msg)
+        mock_client.send_document.assert_awaited_once()
+
+    def test_engine_choice_callback_lengths(self):
+        tid = "C" * 40
+        for prefix in ("dl_vm_", "dl_gh_", "dl_dismiss_", "tog_vlt_", "ref_leech_", "can_leech_"):
+            self.assertLessEqual(len(f"{prefix}{tid}".encode("utf-8")), 64)
+
+    def test_cloud_leech_metadata_parser(self):
+        import scripts.cloud_leech as cloud_leech
+        meta_line = "[#deadbe 12KiB/12KiB(100%) CN:3 SEED:1 DL:4.0KiB] [METADATA]"
+        parsed = cloud_leech.parse_aria2c_line(meta_line, default_size="Detecting...", default_seeds="0")
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["is_metadata"])
+        self.assertEqual(parsed["pct"], 0)
+        self.assertEqual(parsed["size"], "Detecting...")
+
+    def test_extract_sent_message_id(self):
+        fake = MagicMock()
+        fake.updates = []
+        fake.id = 999
+        self.assertEqual(_extract_sent_message_id(fake), 999)
 
 
 if __name__ == "__main__":
