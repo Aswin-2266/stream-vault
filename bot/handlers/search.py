@@ -1,3 +1,4 @@
+import re
 import math
 import html
 import hashlib
@@ -7,7 +8,18 @@ from hydrogram import Client, filters
 from hydrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 import config
 from bot.utils.database import MEDIA_FOLDER, db
-from bot.utils.torrent import search_torrents, extract_language_and_title, get_imdb_suggestion, get_cached_torrent
+from bot.utils.torrent import (
+    format_sources_footer,
+    get_cached_torrent,
+    get_imdb_suggestion,
+    parse_torrent_query,
+    resolve_movies,
+    search_torrents,
+    search_torrents_detailed,
+    extract_episode_hint,
+    extract_language_and_title,
+)
+from bot.utils.titles import title_key
 from bot.utils.library import LibraryResult, audio_label, films_to_choose_from, search_library
 from bot.utils.player import watch_link
 from bot.utils.tmdb import POSTER_URL
@@ -243,6 +255,109 @@ def render_channel_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
 
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
+def render_torrent_picker(qid: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        return "❌ Search session expired. Please type the movie title again.", None
+
+    candidates = data.get("candidates", [])
+    query_label = data.get("clean_title") or data.get("query", "")
+    lines = [
+        f"🎬 **Found {len(candidates)} movies matching** `{query_label}`",
+        "Pick the exact one to search torrents:\n"
+    ]
+    buttons = []
+    for cand in candidates:
+        yr = f" ({cand['year']})" if cand.get("year") else ""
+        lang = f" • {cand['language'].title()}" if cand.get("language") else ""
+        mtype = " • Series" if cand.get("type") == "series" else ""
+        label = f"{cand['title'][:32]}{yr}{lang}{mtype}"
+        lines.append(f"• **{cand['title']}**{yr}{lang}{mtype} (`{cand.get('source', 'IMDb')}`)")
+        buttons.append([InlineKeyboardButton(label, callback_data=f"tpk_{cand['pick_qid']}")])
+
+    buttons.append([InlineKeyboardButton("🔎 Search raw text instead", callback_data=f"traw_{qid}")])
+    if data.get("vault_results"):
+        buttons.append([InlineKeyboardButton(f"📁 Instant Vault ({len(data['vault_results'])})", callback_data=f"sw_vlt_{qid}")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+def _build_no_results_card(data: dict, qid: str, total_vault: int | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
+    title = data.get("clean_title") or data.get("query", "")
+    year = data.get("target_year")
+    lang = data.get("requested_lang")
+    tags = []
+    if year:
+        tags.append(str(year))
+    if lang:
+        tags.append(lang.title())
+    label = f"{title} ({' • '.join(tags)})" if tags else title
+
+    lines = [f"❌ No matching torrent releases found for **{label}**."]
+    if data.get("note"):
+        lines.append(f"ℹ️ {data['note']}")
+    if data.get("sources"):
+        lines.append(
+            "\n" + format_sources_footer(
+                data["sources"],
+                elapsed_s=data.get("elapsed_s"),
+                dropped=data.get("dropped_unrelated", 0),
+            )
+        )
+    if total_vault is not None:
+        lines.append(f"\n📊 **Vault Status:** `{total_vault}` files currently indexed.")
+    lines.append("💡 Tip: Try dropping the year/language, check spelling, or paste a magnet link directly.")
+
+    buttons = []
+    broad_row = []
+    if year:
+        broad_row.append(InlineKeyboardButton("🔎 Try without year", callback_data=f"tbroad_yr_{qid}"))
+    if lang:
+        broad_row.append(InlineKeyboardButton("🌐 Try any language", callback_data=f"tbroad_lg_{qid}"))
+    if broad_row:
+        buttons.append(broad_row)
+    if data.get("picker_qid"):
+        buttons.append([InlineKeyboardButton("◀️ Other movies", callback_data=f"tback_{data['picker_qid']}")])
+    if data.get("suggested_title"):
+        sug = data["suggested_title"]
+        buttons.append([InlineKeyboardButton(f"💡 Search '{sug[:22]}'", callback_data=f"sug_{qid}")])
+    if data.get("vault_results"):
+        buttons.append([InlineKeyboardButton(f"📁 Instant Vault ({len(data['vault_results'])})", callback_data=f"sw_vlt_{qid}")])
+    return "\n".join(lines), (InlineKeyboardMarkup(buttons) if buttons else None)
+
+def _store_torrent_search(
+    qid: str,
+    query: str,
+    search_result: dict,
+    vault_results: list | None = None,
+    suggested: str | None = None,
+    picker_qid: str | None = None,
+) -> dict:
+    year = search_result.get("year")
+    lang = search_result.get("language")
+    title = search_result.get("title") or query
+    entry = {
+        "query": query,
+        "clean_title": f"{title} ({year})" if year else title,
+        "base_title": title,
+        "target_year": year,
+        "requested_lang": lang,
+        "imdb_id": search_result.get("imdb_id"),
+        "media_type": search_result.get("media_type", "movie"),
+        "suggested_title": suggested,
+        "vault_results": vault_results or [],
+        "channel_results": [],
+        "torrent_results": search_result.get("results", []),
+        "note": search_result.get("note", ""),
+        "sources": search_result.get("sources", {}),
+        "elapsed_s": search_result.get("elapsed_s"),
+        "dropped_unrelated": search_result.get("dropped_unrelated", 0),
+        "picker_qid": picker_qid,
+        "vault_page": 0,
+        "channel_page": 0,
+        "torrent_page": 0,
+    }
+    SEARCH_CACHE[qid] = entry
+    return entry
+
 def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup | None]:
     data = SEARCH_CACHE.get(qid)
     if not data:
@@ -250,9 +365,11 @@ def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
 
     tor_list = data.get("torrent_results", [])
     vault_list = data.get("vault_results", [])
-    channel_list = data.get("channel_results", [])
     title = data["clean_title"]
     suggested = data.get("suggested_title")
+
+    if not tor_list:
+        return _build_no_results_card(data, qid)
 
     total_items = len(tor_list)
     total_pages = max(1, math.ceil(total_items / 5))
@@ -266,6 +383,8 @@ def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
         f"⚡ **Cloud Torrents for:** `{title}`",
         f"📄 *Page {page + 1} of {total_pages} • {total_items} releases found • 0 MB Hotspot Data*\n"
     ]
+    if data.get("note"):
+        lines.insert(1, f"ℹ️ *{data['note']}*")
 
     buttons = []
     button_row = []
@@ -276,11 +395,13 @@ def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
         languages = item.get("languages", "Original Audio")
         size = item.get("size", "N/A")
         seed_badge = item.get("seed_badge", f"{item.get('seeds', 0)} Seeds")
+        match_badge = item.get("match_badge", "")
+        badge_str = f" • {match_badge}" if match_badge else ""
         info_hash = item.get("hash")
 
         lines.append(
             f"{i}️⃣ **{name[:65]}**\n"
-            f"   🔊 **Audio:** `{languages}`\n"
+            f"   🔊 **Audio:** `{languages}`{badge_str}\n"
             f"   📦 **Specs:** `{quality}` • `{size}` • {seed_badge}\n"
         )
 
@@ -302,6 +423,18 @@ def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
         if page < total_pages - 1:
             nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"pt_{page + 1}_{qid}"))
         buttons.append(nav_row)
+
+    if data.get("sources"):
+        lines.append(
+            format_sources_footer(
+                data["sources"],
+                elapsed_s=data.get("elapsed_s"),
+                dropped=data.get("dropped_unrelated", 0),
+            )
+        )
+
+    if data.get("picker_qid"):
+        buttons.append([InlineKeyboardButton("◀️ Other movies", callback_data=f"tback_{data['picker_qid']}")])
 
     # Tab Switcher to Instant Vault
     vlt_text = f"📁 Instant Vault ({len(vault_list)})" if vault_list else "📁 Search Vault"
@@ -350,42 +483,76 @@ async def search_handler(client: Client, message: Message):
         text, markup = render_film_picker(qid) if films else render_vault_view(qid, page=0)
         await status_msg.edit_text(text, reply_markup=markup)
 
-    # Scenario 2: Vault empty -> search 30+ online cloud torrents immediately
+    # Scenario 2: Vault empty -> resolve movie candidates and search cloud torrents
     else:
-        clean_title, _ = extract_language_and_title(query)
-        search_term = clean_title if clean_title else query
+        reading = parse_torrent_query(query)
+        ep_hint = extract_episode_hint(query)
+        media_type = "series" if ep_hint else "movie"
+        display_label = f"{reading.title}" + (f" ({reading.year})" if reading.year else "") + (f" • {reading.language.title()}" if reading.language else "")
+        await status_msg.edit_text(f"⚡ Looking up `{display_label}` across Cinemeta / TMDB / indexers...")
+
+        candidates = await asyncio.to_thread(resolve_movies, reading.title, reading.year, reading.language, media_type, 6)
         qid = get_query_id(query)
-        suggested = await asyncio.to_thread(get_imdb_suggestion, search_term)
-        await status_msg.edit_text(f"⚡ Searching 30+ online cloud releases for `{search_term}`...")
-        torrent_results = await asyncio.to_thread(search_torrents, query, 35)
 
-        SEARCH_CACHE[qid] = {
-            "query": query,
-            "clean_title": search_term,
-            "suggested_title": suggested,
-            "vault_results": [],
-            "channel_results": [],
-            "torrent_results": torrent_results,
-            "vault_page": 0,
-            "channel_page": 0,
-            "torrent_page": 0
-        }
+        # If 2+ distinct movies match (e.g. Kiss 2025 vs Kiss of the Spider Woman 2025), let user pick!
+        if len(candidates) > 1:
+            picker_candidates = []
+            for cand in candidates:
+                pick_qid = get_query_id(f"pick|{query}|{cand['id']}")
+                c_copy = dict(cand)
+                c_copy["pick_qid"] = pick_qid
+                picker_candidates.append(c_copy)
+                SEARCH_CACHE[pick_qid] = {
+                    "kind": "torrent_pick",
+                    "picker_qid": qid,
+                    "query": query,
+                    "candidate": c_copy,
+                    "requested_lang": reading.language,
+                    "vault_results": [],
+                }
+            SEARCH_CACHE[qid] = {
+                "kind": "torrent_picker",
+                "query": query,
+                "clean_title": display_label,
+                "base_title": reading.title,
+                "target_year": reading.year,
+                "requested_lang": reading.language,
+                "media_type": media_type,
+                "candidates": picker_candidates,
+                "vault_results": [],
+                "torrent_results": [],
+            }
+            text, markup = render_torrent_picker(qid)
+            await status_msg.edit_text(text, reply_markup=markup)
+            return
 
-        if torrent_results:
+        chosen = candidates[0] if candidates else None
+        extra_keys = [title_key(chosen["original_title"])] if (chosen and chosen.get("original_title")) else None
+        search_result = await asyncio.to_thread(
+            search_torrents_detailed,
+            query,
+            35,
+            chosen["id"] if chosen else None,
+            chosen["title"] if chosen else reading.title,
+            reading.year or (chosen.get("year") if chosen else None),
+            reading.language,
+            chosen.get("type", media_type) if chosen else media_type,
+            extra_keys,
+        )
+        suggested = None
+        if chosen and title_key(chosen["title"]) != title_key(reading.title):
+            suggested = None  # already used resolved title
+        elif not search_result["results"]:
+            suggested = await asyncio.to_thread(get_imdb_suggestion, reading.title)
+
+        data = _store_torrent_search(qid, query, search_result, vault_results=[], suggested=suggested)
+        if search_result["results"]:
             text, markup = render_torrent_view(qid, page=0)
             await status_msg.edit_text(text, reply_markup=markup)
         else:
             total_vault = await db.count_files()
-            sug_text = f"\n\n💡 *Did you mean:* **{suggested}**?" if suggested else ""
-            help_text = (
-                f"❌ No releases found for **{search_term}** in Vault or Torrent Indexers.{sug_text}\n\n"
-                f"📊 **Vault Status:** `{total_vault}` files currently indexed.\n"
-                f"💡 Tip: Check spelling or forward the movie video directly to the bot to index it!"
-            )
-            buttons = []
-            if suggested:
-                buttons.append([InlineKeyboardButton(f"💡 Search '{suggested[:22]}'", callback_data=f"sug_{qid}")])
-            await status_msg.edit_text(help_text, reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
+            text, markup = _build_no_results_card(data, qid, total_vault=total_vault)
+            await status_msg.edit_text(text, reply_markup=markup)
 
 @Client.on_callback_query(filters.regex(r"^sug_"))
 async def suggestion_search_callback(client: Client, callback: CallbackQuery):
@@ -413,19 +580,11 @@ async def suggestion_search_callback(client: Client, callback: CallbackQuery):
         except Exception:
             pass
 
-    torrent_results = await asyncio.to_thread(search_torrents, new_query, 35)
+    search_result = await asyncio.to_thread(search_torrents_detailed, new_query, 35)
+    torrent_results = search_result["results"]
 
-    SEARCH_CACHE[new_qid] = {
-        "query": new_query,
-        "clean_title": search_term,
-        "suggested_title": None,
-        "vault_results": vault_results,
-        "channel_results": channel_results,
-        "torrent_results": torrent_results,
-        "vault_page": 0,
-        "channel_page": 0,
-        "torrent_page": 0
-    }
+    _store_torrent_search(new_qid, new_query, search_result, vault_results=vault_results, suggested=None)
+    SEARCH_CACHE[new_qid]["channel_results"] = channel_results
 
     if vault_results:
         text, markup = render_vault_view(new_qid, page=0)
@@ -549,6 +708,131 @@ async def select_torrent_callback(client: Client, callback: CallbackQuery):
         disable_web_page_preview=True
     )
 
+@Client.on_callback_query(filters.regex(r"^tpk_"))
+async def pick_torrent_movie_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    pick_qid = callback.data.replace("tpk_", "", 1)
+    pick_data = SEARCH_CACHE.get(pick_qid)
+    if not pick_data or pick_data.get("kind") != "torrent_pick":
+        await callback.answer("Selection expired. Please search again.", show_alert=True)
+        return
+
+    cand = pick_data["candidate"]
+    lang = pick_data.get("requested_lang")
+    label = f"{cand['title']}" + (f" ({cand['year']})" if cand.get("year") else "")
+    await callback.answer(f"Searching torrents for {label}...")
+    await callback.message.edit_text(f"⚡ Searching torrent indexers concurrently for `{label}`...")
+
+    extra_keys = [title_key(cand["original_title"])] if cand.get("original_title") else None
+    search_result = await asyncio.to_thread(
+        search_torrents_detailed,
+        pick_data["query"],
+        35,
+        cand["id"],
+        cand["title"],
+        cand.get("year"),
+        lang,
+        cand.get("type", "movie"),
+        extra_keys,
+    )
+    _store_torrent_search(
+        pick_qid,
+        pick_data["query"],
+        search_result,
+        vault_results=pick_data.get("vault_results", []),
+        picker_qid=pick_data.get("picker_qid"),
+    )
+    text, markup = render_torrent_view(pick_qid, page=0)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@Client.on_callback_query(filters.regex(r"^tback_"))
+async def back_to_torrent_picker_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    picker_qid = callback.data.replace("tback_", "", 1)
+    if picker_qid not in SEARCH_CACHE or not SEARCH_CACHE[picker_qid].get("candidates"):
+        await callback.answer("Movie list expired. Please search again.", show_alert=True)
+        return
+    await callback.answer()
+    text, markup = render_torrent_picker(picker_qid)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@Client.on_callback_query(filters.regex(r"^traw_"))
+async def raw_torrent_search_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    qid = callback.data.replace("traw_", "", 1)
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        await callback.answer("Session expired. Please search again.", show_alert=True)
+        return
+    await callback.answer("Searching raw text...")
+    title = data.get("base_title") or data.get("query", "")
+    year = data.get("target_year")
+    lang = data.get("requested_lang")
+    await callback.message.edit_text(f"⚡ Searching indexers directly for `{data.get('clean_title') or title}`...")
+    search_result = await asyncio.to_thread(
+        search_torrents_detailed,
+        data["query"],
+        35,
+        "",  # Skip IMDb/Cinemeta ID lock for raw text search
+        title,
+        year,
+        lang,
+        data.get("media_type", "movie"),
+    )
+    out_qid = get_query_id(f"raw|{data['query']}")
+    _store_torrent_search(out_qid, data["query"], search_result, vault_results=data.get("vault_results", []), picker_qid=qid)
+    text, markup = render_torrent_view(out_qid, page=0)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@Client.on_callback_query(filters.regex(r"^tbroad_(yr|lg)_"))
+async def broaden_torrent_search_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    m = re.match(r"^tbroad_(yr|lg)_(.+)$", callback.data)
+    if not m:
+        await callback.answer("Invalid request.", show_alert=True)
+        return
+    mode, qid = m.group(1), m.group(2)
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        await callback.answer("Session expired. Please search again.", show_alert=True)
+        return
+
+    base_title = data.get("base_title") or data.get("clean_title") or data.get("query", "")
+    new_year = 0 if mode == "yr" else data.get("target_year")
+    new_lang = "" if mode == "lg" else data.get("requested_lang")
+    note_action = "without year filter" if mode == "yr" else "across all languages"
+    await callback.answer(f"Retrying {note_action}...")
+    await callback.message.edit_text(f"⚡ Searching `{base_title}` {note_action}...")
+
+    search_result = await asyncio.to_thread(
+        search_torrents_detailed,
+        base_title if (not new_year and not new_lang) else data["query"],
+        35,
+        data.get("imdb_id"),
+        base_title,
+        new_year,
+        new_lang if new_lang else None,
+        data.get("media_type", "movie"),
+    )
+    new_qid = get_query_id(f"broad|{mode}|{qid}|{base_title}")
+    _store_torrent_search(
+        new_qid,
+        data["query"],
+        search_result,
+        vault_results=data.get("vault_results", []),
+        picker_qid=data.get("picker_qid"),
+    )
+    text, markup = render_torrent_view(new_qid, page=0)
+    await callback.message.edit_text(text, reply_markup=markup)
+
 @Client.on_callback_query(filters.regex(r"^sw_tor_"))
 async def switch_to_torrents_callback(client: Client, callback: CallbackQuery):
     """Switches view to the Cloud Torrents Tab"""
@@ -560,8 +844,16 @@ async def switch_to_torrents_callback(client: Client, callback: CallbackQuery):
 
     await callback.answer("Opening Cloud Torrents...")
     if not data.get("torrent_results"):
-        await callback.message.edit_text(f"⚡ Fetching 30+ cloud torrent releases for `{data['clean_title']}`...")
-        data["torrent_results"] = await asyncio.to_thread(search_torrents, data["query"], 35)
+        await callback.message.edit_text(f"⚡ Searching cloud torrent releases for `{data['clean_title']}`...")
+        search_result = await asyncio.to_thread(search_torrents_detailed, data["query"], 35)
+        data["torrent_results"] = search_result["results"]
+        data["note"] = search_result["note"]
+        data["sources"] = search_result["sources"]
+        data["elapsed_s"] = search_result["elapsed_s"]
+        data["dropped_unrelated"] = search_result["dropped_unrelated"]
+        data["base_title"] = search_result["title"]
+        data["target_year"] = search_result["year"]
+        data["requested_lang"] = search_result["language"]
 
     text, markup = render_torrent_view(qid, page=data.get("torrent_page", 0))
     await callback.message.edit_text(text, reply_markup=markup)
