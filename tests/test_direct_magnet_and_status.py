@@ -312,8 +312,134 @@ class TestTorrentDecodeAndFastUpload(unittest.TestCase):
     def test_extract_sent_message_id(self):
         fake = MagicMock()
         fake.updates = []
+        # Reset
         fake.id = 999
         self.assertEqual(_extract_sent_message_id(fake), 999)
+
+
+class TestSecurityAndReliabilityFixes(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = "test_security_fixes_temp"
+        os.makedirs(self.test_dir, exist_ok=True)
+        self.orig_dir = config.DOWNLOAD_DIR
+        self.orig_allowed = config.ALLOWED_USERS
+        self.orig_retention = config.STORAGE_RETENTION_DAYS
+        config.DOWNLOAD_DIR = self.test_dir
+
+    def tearDown(self):
+        config.DOWNLOAD_DIR = self.orig_dir
+        config.ALLOWED_USERS = self.orig_allowed
+        config.STORAGE_RETENTION_DAYS = self.orig_retention
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_shadowing_tgcrypto_removed(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.assertFalse(os.path.exists(os.path.join(repo_root, "tgcrypto.py")))
+
+    def test_dockerignore_excludes_secrets(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        di_path = os.path.join(repo_root, ".dockerignore")
+        self.assertTrue(os.path.isfile(di_path))
+        with open(di_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn(".env", content)
+        self.assertIn("*.session", content)
+
+    def test_is_authorized_fails_closed(self):
+        from bot.handlers.start import is_authorized
+        config.ALLOWED_USERS = set()
+        self.assertFalse(is_authorized(123456))
+        config.ALLOWED_USERS = {999}
+        self.assertFalse(is_authorized(123456))
+        self.assertTrue(is_authorized(999))
+
+    def test_cleaner_skips_active_task_directory(self):
+        from bot.utils.cleaner import clean_storage
+        active_dir = os.path.join(self.test_dir, "task_ACTIVE123")
+        stale_dir = os.path.join(self.test_dir, "task_STALE456")
+        os.makedirs(active_dir, exist_ok=True)
+        os.makedirs(stale_dir, exist_ok=True)
+
+        active_file = os.path.join(active_dir, "downloading.mkv")
+        stale_file = os.path.join(stale_dir, "old.mkv")
+        for p in (active_file, stale_file):
+            with open(p, "wb") as f:
+                f.write(b"x" * 1024)
+            old_t = time.time() - (5 * 86400)
+            os.utime(p, (old_t, old_t))
+
+        config.STORAGE_RETENTION_DAYS = 3
+        res = clean_storage(protected_dirs={active_dir})
+        self.assertEqual(res["deleted_files"], 1)
+        self.assertTrue(os.path.exists(active_file))
+        self.assertFalse(os.path.exists(stale_file))
+
+    def test_search_files_excludes_empty_file_id(self):
+        from bot.utils.database import Database
+        db_obj = Database()
+        mock_col = MagicMock()
+        captured = {}
+
+        class _EmptyCursor:
+            def limit(self, n):
+                return self
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        def fake_find(filt):
+            captured["filter"] = filt
+            return _EmptyCursor()
+
+        mock_col.find = fake_find
+        db_obj._files = mock_col
+
+        asyncio.run(db_obj.search_files("Inception"))
+        self.assertIn("file_id", captured["filter"])
+        self.assertEqual(captured["filter"]["file_id"], {"$exists": True, "$nin": ["", None]})
+
+    def test_split_failure_removes_partial_parts_and_raises(self):
+        from unittest.mock import patch
+        from bot.utils.vm_leech import split_video_lossless, TELEGRAM_MAX_BYTES
+
+        big_file = os.path.join(self.test_dir, "movie.mkv")
+        with open(big_file, "wb") as f:
+            f.seek(TELEGRAM_MAX_BYTES + 1024 * 1024)
+            f.write(b"\0")
+
+        partial_part = os.path.join(self.test_dir, "movie.part00.mkv")
+
+        def fake_run(*args, **kwargs):
+            with open(partial_part, "wb") as pf:
+                pf.write(b"corrupt partial")
+            raise RuntimeError("ffmpeg crashed")
+
+        with patch("bot.utils.vm_leech.subprocess.check_output", return_value=b"3600.0"), \
+             patch("bot.utils.vm_leech.subprocess.run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                split_video_lossless(big_file)
+
+        self.assertFalse(os.path.exists(partial_part))
+
+    def test_progress_error_never_logs_bot_token(self):
+        from unittest.mock import patch
+        import logging
+        from bot.utils.vm_leech import send_telegram_progress
+
+        secret_token = "123456:SECRET_TOKEN_SHOULD_NEVER_LOG"
+        with patch("bot.utils.vm_leech.requests.post", side_effect=Exception(f"Connection error for https://api.telegram.org/bot{secret_token}/editMessageText")):
+            with self.assertLogs("VMLeech", level="WARNING") as cm:
+                send_telegram_progress(
+                    bot_token=secret_token, chat_id=1, message_id=2,
+                    title="Test", size="1 GB", seeds="5", magnet="", pct=10
+                )
+        joined = "\n".join(cm.output)
+        self.assertNotIn(secret_token, joined)
+        self.assertIn("Exception", joined)
 
 
 if __name__ == "__main__":

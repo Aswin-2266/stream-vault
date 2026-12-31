@@ -115,6 +115,9 @@ async def main():
 if __name__ == "__main__":
     if not config.validate_config():
         logger.warning("Application started with incomplete configuration. Please check your .env settings.")
+    if not config.ALLOWED_USERS:
+        logger.critical("ALLOWED_USERS is empty or invalid. Refusing to start with an open whitelist.")
+        raise SystemExit(1)
     
     try:
         asyncio.run(main())

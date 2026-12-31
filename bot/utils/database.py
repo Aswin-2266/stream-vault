@@ -75,8 +75,12 @@ class Database:
 
         # Create regex pattern matching all tokens in any order
         # e.g. "Avatar 2" -> pattern matches items containing both Avatar and 2
+        # Only return records that have a permanent Telegram file_id uploaded
         regex_pattern = "".join([f"(?=.*{re.escape(token)})" for token in tokens])
-        search_filter = {"file_name": {"$regex": regex_pattern, "$options": "i"}}
+        search_filter = {
+            "file_name": {"$regex": regex_pattern, "$options": "i"},
+            "file_id": {"$exists": True, "$nin": ["", None]}
+        }
 
         cursor = self._files.find(search_filter).limit(limit)
         results = []

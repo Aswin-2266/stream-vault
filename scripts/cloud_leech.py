@@ -219,7 +219,8 @@ def send_telegram_progress(
             time.sleep(retry_after)
             requests.post(url, json=payload, timeout=5)
     except Exception as e:
-        logger.warning(f"Telegram progress edit failed: {e}")
+        # Never log raw requests exceptions because they embed the Bot API URL containing BOT_TOKEN
+        logger.warning(f"Telegram progress edit failed: {type(e).__name__}")
 
 
 def run_aria2c(
@@ -404,16 +405,36 @@ def split_video(file_path: str) -> list[str]:
         "-reset_timestamps", "1",
         out_pattern
     ]
-    subprocess.run(split_cmd, check=True)
-
     directory = os.path.dirname(file_path) or "."
     base_fn = os.path.basename(base_name)
+
+    try:
+        subprocess.run(split_cmd, check=True)
+    except Exception as e:
+        for f in os.listdir(directory):
+            if f.startswith(base_fn + ".part") and f.endswith(ext):
+                try:
+                    os.remove(os.path.join(directory, f))
+                except Exception:
+                    pass
+        raise RuntimeError(f"Video splitting failed for {os.path.basename(file_path)}; partial parts removed.") from e
+
     parts = []
     for f in sorted(os.listdir(directory)):
         if f.startswith(base_fn + ".part") and f.endswith(ext):
-            parts.append(os.path.join(directory, f))
+            part_p = os.path.join(directory, f)
+            if os.path.getsize(part_p) > 0:
+                parts.append(part_p)
+            else:
+                try:
+                    os.remove(part_p)
+                except Exception:
+                    pass
 
-    return parts or [file_path]
+    if not parts:
+        raise RuntimeError(f"Video splitting produced no valid output parts for {os.path.basename(file_path)}.")
+
+    return parts
 
 
 async def process_cloud_leech(

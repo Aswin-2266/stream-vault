@@ -4,10 +4,9 @@ import config
 from bot.utils.database import db
 
 def is_authorized(user_id: int) -> bool:
-    """Checks if a user is allowed to access the bot (Whitelist security)"""
+    """Checks if a user is allowed to access the bot (fail-closed whitelist security)."""
     if not config.ALLOWED_USERS:
-        # If no whitelist is defined, allow (can be set to restricted in production)
-        return True
+        return False
     return user_id in config.ALLOWED_USERS
 
 @Client.on_message(filters.command(["start", "help"]) & filters.private)

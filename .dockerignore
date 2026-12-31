@@ -1,0 +1,34 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+*.session-shm
+*.session-wal
+
+# Virtual environments & caches
+venv/
+env/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime data & binaries
+downloads/
+temp/
+cache/
+logs/
+*.log
+*.part
+*.torrent
+bin/
+
+# Repo metadata & docs/tests
+.git/
+.github/
+tests/
+conversations/
+.DS_Store
+Thumbs.db

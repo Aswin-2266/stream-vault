@@ -6,6 +6,7 @@ import html
 import shutil
 import asyncio
 import hashlib
+import secrets
 import logging
 import mimetypes
 import subprocess
@@ -221,7 +222,7 @@ def send_telegram_progress(
         f"🚀 <b>Live Leech Status:</b>\n"
         f"{status_line}\n"
         f"{stream_section}"
-        f"🌐 <b>Server:</b> Oracle Cloud (<code>140.245.193.224</code>)\n"
+        f"🌐 <b>Server:</b> Oracle Cloud (<code>{html.escape(config.SERVER_HOST_LABEL)}</code>)\n"
         f"📱 <b>Mobile Hotspot Data Used:</b> <b>0 MB</b>{footer_time}"
     )
 
@@ -266,9 +267,11 @@ def send_telegram_progress(
             time.sleep(retry_after)
             res = requests.post(url, json=payload, timeout=5)
         if res.status_code != 200 and "message is not modified" not in res.text:
-            logger.warning(f"Telegram progress edit returned {res.status_code}: {res.text}")
+            safe_body = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", res.text[:200])
+            logger.warning(f"Telegram progress edit returned {res.status_code}: {safe_body}")
     except Exception as e:
-        logger.warning(f"Telegram progress edit failed: {e}")
+        # Never log raw requests exceptions because they embed the Bot API URL containing BOT_TOKEN
+        logger.warning(f"Telegram progress edit failed: {type(e).__name__}")
 
 def find_all_video_files(download_dir: str) -> list[str]:
     video_files = []
@@ -365,19 +368,40 @@ def split_video_lossless(file_path: str) -> list[str]:
         "-reset_timestamps", "1",
         out_pattern
     ]
+    directory = os.path.dirname(file_path) or "."
+    base_fn = os.path.basename(base_name)
+
+    def _cleanup_partial_parts():
+        for f in os.listdir(directory):
+            if f.startswith(base_fn + ".part") and f.endswith(ext):
+                try:
+                    os.remove(os.path.join(directory, f))
+                except Exception:
+                    pass
+
     try:
         subprocess.run(split_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
     except Exception as e:
-        logger.error(f"ffmpeg split execution failed: {e}")
+        _cleanup_partial_parts()
+        logger.error(f"ffmpeg split execution failed for {os.path.basename(file_path)}: {type(e).__name__}")
+        raise RuntimeError(f"Video splitting failed for {os.path.basename(file_path)}; partial parts removed.") from e
 
-    directory = os.path.dirname(file_path) or "."
-    base_fn = os.path.basename(base_name)
     parts = []
     for f in sorted(os.listdir(directory)):
         if f.startswith(base_fn + ".part") and f.endswith(ext):
-            parts.append(os.path.join(directory, f))
+            part_p = os.path.join(directory, f)
+            if os.path.getsize(part_p) > 0:
+                parts.append(part_p)
+            else:
+                try:
+                    os.remove(part_p)
+                except Exception:
+                    pass
 
-    return parts or [file_path]
+    if not parts:
+        raise RuntimeError(f"Video splitting produced no valid output parts for {os.path.basename(file_path)}.")
+
+    return parts
 
 class VMLeechManager:
     """
@@ -627,7 +651,7 @@ class VMLeechManager:
                     status_text=f"✂️ <b>Lossless Video Splitting:</b> File ({format_size(raw_size)}) exceeds 1.95 GB. Splitting into parts..."
                 )
 
-            parts = split_video_lossless(file_path)
+            parts = await asyncio.to_thread(split_video_lossless, file_path)
             is_split = len(parts) > 1
             base_unique_id = pre_unique_map.get(file_path, "")
 
@@ -635,7 +659,7 @@ class VMLeechManager:
                 part_name = os.path.basename(part_path)
                 part_size = os.path.getsize(part_path)
                 part_label = f" (Part {part_idx}/{len(parts)})" if is_split else ""
-                actual_unique_id = base_unique_id if not is_split else hashlib.md5(f"{base_unique_id}_p{part_idx}".encode()).hexdigest()[:12]
+                actual_unique_id = base_unique_id if (not is_split and base_unique_id) else secrets.token_urlsafe(16)
                 mime_type = guess_mime_type(part_path)
 
                 logger.info(f"{file_label}Uploading {part_name}{part_label} to Telegram Vault...")
@@ -850,7 +874,7 @@ class VMLeechManager:
                     raw_fn = os.path.basename(file_path)
                     raw_sz = os.path.getsize(file_path)
                     total_size_bytes += raw_sz
-                    unique_id = hashlib.md5(f"{task_id}_{file_idx}_{raw_fn}".encode()).hexdigest()[:12]
+                    unique_id = secrets.token_urlsafe(16)
                     pre_unique_map[file_path] = unique_id
                     unique_ids.append(unique_id)
                     stream_link = f"{config.STREAM_URL}/stream/{unique_id}"
@@ -971,7 +995,7 @@ class VMLeechManager:
                     )
 
                 logger.info(f"[Oracle VM Leech] Finished successfully: {title}")
-                clean_storage()
+                await asyncio.to_thread(clean_storage)
 
             except asyncio.CancelledError:
                 self._cleanup_task_dir(task_dir, torrent_file_path)

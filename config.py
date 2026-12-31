@@ -1,5 +1,6 @@
 import os
 import sys
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 # Load local .env if available
@@ -30,13 +31,19 @@ ALLOWED_USERS = set()
 if raw_allowed:
     for uid in raw_allowed.split(","):
         uid = uid.strip()
+        if not uid:
+            continue
         if uid.isdigit():
             ALLOWED_USERS.add(int(uid))
+        else:
+            print(f"[!] Warning: Ignoring invalid non-numeric ALLOWED_USERS entry: {uid!r}")
 
 # --- Streaming Web Server Settings ---
 PORT = int(os.getenv("PORT", "7860"))
 HOST = os.getenv("HOST", "0.0.0.0")
 STREAM_URL = os.getenv("STREAM_URL", f"http://localhost:{PORT}").rstrip("/")
+_parsed_stream = urlparse(STREAM_URL)
+SERVER_HOST_LABEL = os.getenv("SERVER_HOST_LABEL", "").strip() or (_parsed_stream.hostname or "Oracle Cloud")
 
 # --- Channel Indexing List ---
 raw_channels = os.getenv("CHANNELS_TO_INDEX", "")
@@ -71,6 +78,8 @@ def validate_config():
         missing.append("LOG_CHANNEL_ID")
     if not MONGO_URI:
         missing.append("MONGO_URI")
+    if not ALLOWED_USERS:
+        missing.append("ALLOWED_USERS")
 
     if missing:
         print(f"[!] Warning: Missing required configuration keys in environment: {', '.join(missing)}")

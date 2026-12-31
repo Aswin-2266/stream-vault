@@ -195,7 +195,7 @@ async def start_vm_leech_from_selection(callback: CallbackQuery, selection: dict
         f"🔊 **Audio:** `{languages}`\n\n"
         f"🚀 **Live Leech Status:**\n"
         f"`[░░░░░░░░░░░░░░] 0%` • {status_label}...\n"
-        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Micro (~50 Mbps cap)\n"
+        f"🌐 **Server:** Oracle Cloud (`{config.SERVER_HOST_LABEL}`) • Micro (~50 Mbps cap)\n"
         f"📱 **Mobile Hotspot Data Used:** **0 MB**"
     )
     await callback.message.edit_text(
@@ -696,7 +696,7 @@ async def leech_vm_callback_handler(client: Client, callback: CallbackQuery):
     status_msg = await callback.message.edit_text("⏳ Queuing download on Oracle Cloud VM...")
 
     info_hash = callback.data.replace("leech_vm_", "")
-    item = get_torrent_item(info_hash)
+    item = await asyncio.to_thread(get_torrent_item, info_hash)
 
     if not item:
         await status_msg.edit_text("❌ Selected torrent session has expired or is no longer available. Please search again.")
@@ -737,7 +737,7 @@ async def leech_vm_callback_handler(client: Client, callback: CallbackQuery):
         f"🔊 **Audio:** `{languages}`\n\n"
         f"🚀 **Live Leech Status:**\n"
         f"`[░░░░░░░░░░░░░░] 0%` • {status_label}...\n"
-        f"🌐 **Server:** Oracle Cloud (`140.245.193.224`) • Micro (~50 Mbps cap)\n"
+        f"🌐 **Server:** Oracle Cloud (`{config.SERVER_HOST_LABEL}`) • Micro (~50 Mbps cap)\n"
         f"📱 **Mobile Hotspot Data Used:** **0 MB**"
     )
     markup = _build_direct_leech_markup(task_id=info_hash, info_hash=info_hash, save_to_vault=True)
@@ -757,7 +757,7 @@ async def leech_gh_callback_handler(client: Client, callback: CallbackQuery):
     status_msg = await callback.message.edit_text("⏳ Contacting GitHub Actions runner...")
 
     info_hash = callback.data.replace("leech_gh_", "")
-    item = get_torrent_item(info_hash)
+    item = await asyncio.to_thread(get_torrent_item, info_hash)
 
     if not item:
         await status_msg.edit_text("❌ Selected torrent session has expired or is no longer available. Please search again.")

@@ -2,6 +2,7 @@ import math
 import html
 import hashlib
 import logging
+import asyncio
 from hydrogram import Client, filters
 from hydrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 import config
@@ -273,7 +274,7 @@ async def search_handler(client: Client, message: Message):
     search_term = clean_title if clean_title else query
     qid = get_query_id(query)
 
-    suggested = get_imdb_suggestion(search_term)
+    suggested = await asyncio.to_thread(get_imdb_suggestion, search_term)
 
     status_msg = await message.reply_text(f"🔍 Searching library for `{search_term}`...")
     vault_results = await db.search_files(search_term, limit=50)
@@ -309,7 +310,7 @@ async def search_handler(client: Client, message: Message):
     # Scenario 2: Vault empty -> search 30+ online cloud torrents immediately
     else:
         await status_msg.edit_text(f"⚡ Searching 30+ online cloud releases for `{search_term}`...")
-        torrent_results = search_torrents(query, limit=35)
+        torrent_results = await asyncio.to_thread(search_torrents, query, 35)
 
         SEARCH_CACHE[qid] = {
             "query": query,
@@ -371,7 +372,7 @@ async def suggestion_search_callback(client: Client, callback: CallbackQuery):
         except Exception:
             pass
 
-    torrent_results = search_torrents(new_query, limit=35)
+    torrent_results = await asyncio.to_thread(search_torrents, new_query, 35)
 
     SEARCH_CACHE[new_qid] = {
         "query": new_query,
@@ -519,7 +520,7 @@ async def switch_to_torrents_callback(client: Client, callback: CallbackQuery):
     await callback.answer("Opening Cloud Torrents...")
     if not data.get("torrent_results"):
         await callback.message.edit_text(f"⚡ Fetching 30+ cloud torrent releases for `{data['clean_title']}`...")
-        data["torrent_results"] = search_torrents(data["query"], limit=35)
+        data["torrent_results"] = await asyncio.to_thread(search_torrents, data["query"], 35)
 
     text, markup = render_torrent_view(qid, page=data.get("torrent_page", 0))
     await callback.message.edit_text(text, reply_markup=markup)
@@ -539,6 +540,9 @@ async def switch_to_vault_callback(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^copy_mag_"))
 async def copy_magnet_callback(client: Client, callback: CallbackQuery):
     """Sends the 1-tap copyable magnet link as a clean standalone message."""
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
     info_hash = callback.data.replace("copy_mag_", "")
     item = get_cached_torrent(info_hash)
     if not item:
@@ -563,6 +567,9 @@ async def noop_callback(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^get_"))
 async def deliver_file_callback(client: Client, callback: CallbackQuery):
     """Delivers the requested file from the vault along with Direct Stream Link."""
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
     unique_id = callback.data.split("get_")[1]
     file_doc = await db.get_file_by_id(unique_id)
 
@@ -570,10 +577,20 @@ async def deliver_file_callback(client: Client, callback: CallbackQuery):
         await callback.answer("File not found in database.", show_alert=True)
         return
 
-    await callback.answer("Delivering file...")
+    tg_file_id = file_doc.get("file_id")
     file_name = file_doc.get("file_name", "movie.mp4")
     file_size = format_size(file_doc.get("file_size", 0))
     stream_link = f"{config.STREAM_URL}/stream/{unique_id}"
+
+    if not tg_file_id:
+        await callback.answer("Not uploaded to Telegram Vault yet.", show_alert=True)
+        await callback.message.reply_text(
+            f"ℹ️ **{file_name}** is not backed up to Telegram Vault yet.\n"
+            f"🔗 **Direct Stream Link:**\n`{stream_link}`"
+        )
+        return
+
+    await callback.answer("Delivering file...")
 
     caption = (
         f"🎬 **{file_name}**\n\n"
@@ -584,7 +601,7 @@ async def deliver_file_callback(client: Client, callback: CallbackQuery):
     try:
         await client.send_cached_media(
             chat_id=callback.message.chat.id,
-            file_id=file_doc["file_id"],
+            file_id=tg_file_id,
             caption=caption
         )
     except Exception as e:

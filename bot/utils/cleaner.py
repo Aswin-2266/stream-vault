@@ -25,28 +25,59 @@ def get_disk_usage(path: str = ".") -> dict:
         logger.warning(f"Could not calculate disk usage for {path}: {e}")
         return {"total_gb": 0, "used_gb": 0, "free_gb": 0, "percent_used": 0}
 
-def clean_storage() -> dict:
+def _get_protected_task_dirs(download_dir: str) -> set[str]:
+    """Returns normalized absolute paths for currently active/pending leech task directories."""
+    protected: set[str] = set()
+    try:
+        from bot.utils.vm_leech import vm_leech_manager
+        active_ids = set(vm_leech_manager.active_tasks.keys()) | set(vm_leech_manager.pending_tasks.keys())
+        for tid in active_ids:
+            protected.add(os.path.abspath(os.path.join(download_dir, f"task_{tid}")))
+    except Exception:
+        pass
+    return protected
+
+def _is_protected_path(filepath: str, protected_dirs: set[str], torrents_dir: str, now: float) -> bool:
+    abs_fp = os.path.abspath(filepath)
+    for pdir in protected_dirs:
+        if abs_fp == pdir or abs_fp.startswith(pdir + os.sep):
+            return True
+    # Protect recently uploaded .torrent files (< 1 hour old) while user decides/queues
+    if abs_fp.startswith(torrents_dir + os.sep):
+        try:
+            if (now - os.path.getmtime(abs_fp)) < 3600:
+                return True
+        except Exception:
+            return True
+    return False
+
+def clean_storage(protected_dirs: set[str] | None = None) -> dict:
     """
     Automated FIFO Rolling Storage Purge:
     1. Removes files older than config.STORAGE_RETENTION_DAYS (default 3 days).
     2. If disk usage exceeds config.MAX_DISK_USAGE_PERCENT (default 75%),
        deletes oldest files first until disk usage drops below the safe threshold.
-    Note: Media is already permanently safe in Telegram Vault channel!
+    Skips active/pending leech task directories so in-progress downloads are never wiped.
     """
     download_dir = config.DOWNLOAD_DIR
     if not os.path.exists(download_dir):
         return {"deleted_files": 0, "freed_mb": 0.0, "reason": "dir_not_found"}
+
+    active_protected = {os.path.abspath(p) for p in protected_dirs} if protected_dirs is not None else _get_protected_task_dirs(download_dir)
+    torrents_dir = os.path.abspath(os.path.join(download_dir, "torrents"))
 
     now = time.time()
     retention_seconds = config.STORAGE_RETENTION_DAYS * 86400
     deleted_files = 0
     freed_bytes = 0
 
-    # Collect all video and media files with metadata
+    # Collect all non-protected files with metadata
     candidates = []
     for root, _, files in os.walk(download_dir):
         for f in files:
             filepath = os.path.join(root, f)
+            if _is_protected_path(filepath, active_protected, torrents_dir, now):
+                continue
             try:
                 st = os.stat(filepath)
                 candidates.append({
@@ -96,10 +127,12 @@ def clean_storage() -> dict:
             if usage["percent_used"] <= target_pct:
                 break
 
-    # Clean up empty subdirectories
+    # Clean up empty subdirectories (never delete active task dirs)
     for root, dirs, _ in os.walk(download_dir, topdown=False):
         for d in dirs:
             dirpath = os.path.join(root, d)
+            if os.path.abspath(dirpath) in active_protected:
+                continue
             try:
                 if not os.listdir(dirpath):
                     os.rmdir(dirpath)
@@ -121,17 +154,16 @@ async def periodic_cleaner_task():
     logger.info(f"Starting Storage Cleaner Daemon (Retention: {config.STORAGE_RETENTION_DAYS} days, Max Disk: {config.MAX_DISK_USAGE_PERCENT}%)...")
     while True:
         try:
-            res = clean_storage()
-            if res.get("deleted_files", 0) > 0 and db.db is not None:
+            res = await asyncio.to_thread(clean_storage)
+            if res.get("deleted_files", 0) > 0:
                 try:
-                    await db.db["system_logs"].insert_one({
-                        "level": "INFO",
-                        "source": "storage_cleaner",
-                        "module": "Cleaner",
-                        "message": f"Purged {res['deleted_files']} cached files, freed {res['freed_mb']} MB",
-                        "context": res,
-                        "created_at": datetime.datetime.utcnow()
-                    })
+                    await db.log_system(
+                        level="INFO",
+                        module="Cleaner",
+                        message=f"Purged {res['deleted_files']} cached files, freed {res['freed_mb']} MB",
+                        context=res,
+                        source="storage_cleaner"
+                    )
                 except Exception:
                     pass
         except Exception as e:
