@@ -4,10 +4,12 @@ import hashlib
 import logging
 import asyncio
 from hydrogram import Client, filters
-from hydrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from hydrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 import config
 from bot.utils.database import db
-from bot.utils.torrent import search_torrents, extract_language_and_title, get_imdb_suggestion, get_cached_torrent, LANGUAGE_MAP
+from bot.utils.torrent import search_torrents, extract_language_and_title, get_imdb_suggestion, get_cached_torrent
+from bot.utils.library import LibraryResult, audio_label, films_to_choose_from, search_library
+from bot.utils.tmdb import POSTER_URL
 from bot.utils.userbot import userbot_harvester
 from bot.handlers.start import is_authorized
 from bot.handlers.indexer import format_size
@@ -44,6 +46,8 @@ def render_vault_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarku
         f"📁 **Instant Vault Files for:** `{title}`",
         f"📄 *Page {page + 1} of {total_pages} • Total {total_items} available*\n"
     ]
+    if data.get("note"):
+        lines.insert(1, f"ℹ️ {data['note']}")
 
     buttons = []
     button_row = []
@@ -64,9 +68,11 @@ def render_vault_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarku
         elif "480p" in fn_low:
             res = "480p"
 
+        audio = audio_label(item)
         lines.append(
             f"{i}️⃣ **{file_name[:65]}**\n"
-            f"   📦 **Size:** `{file_size}` • `{res}` • ⚡ Instant Stream\n"
+            + (f"   🔊 **Audio:** `{audio}`\n" if audio else "")
+            + f"   📦 **Size:** `{file_size}` • `{res}` • ⚡ Instant Stream\n"
         )
 
         btn_label = f"📁 #{i} ({res})"
@@ -88,6 +94,9 @@ def render_vault_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarku
             nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"pv_{page + 1}_{qid}"))
         buttons.append(nav_row)
 
+    if data.get("films_qid"):
+        buttons.append([InlineKeyboardButton("🎞 Other films with this title", callback_data=f"flb_{data['films_qid']}")])
+
     # Tab Switcher to Cloud Torrents
     tor_text = f"⚡ Cloud Torrents ({len(tor_list)})" if tor_list else "⚡ Search Torrents"
     buttons.append([InlineKeyboardButton(tor_text, callback_data=f"sw_tor_{qid}")])
@@ -98,6 +107,64 @@ def render_vault_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarku
         buttons.append([InlineKeyboardButton(f"💡 Search '{suggested[:22]}'", callback_data=f"sug_{qid}")])
 
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+def cache_library_result(query: str, result: LibraryResult) -> str:
+    """Stores vault results for paging, plus one entry per film when the title is shared."""
+    def entry(title: str, files: list[dict], **extra) -> dict:
+        return {
+            "query": query, "clean_title": title, "suggested_title": None,
+            "vault_results": files, "channel_results": [], "torrent_results": [],
+            "vault_page": 0, "channel_page": 0, "torrent_page": 0, **extra
+        }
+
+    qid = get_query_id(query)
+    films = films_to_choose_from(result)
+    for film in films:
+        film["qid"] = get_query_id(f"{query}|{film['year']}|{film['files'][0]['_id']}")
+        SEARCH_CACHE[film["qid"]] = entry(f"{film['title']} ({film['year']})", film["files"], films_qid=qid)
+    title = f"{result.title} ({result.year})" if result.year else result.title
+    SEARCH_CACHE[qid] = entry(title, result.files, note=result.note, films=films)
+    return qid
+
+def render_film_picker(qid: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        return "❌ Search session expired. Please type the movie title again.", None
+
+    buttons = []
+    for film in data["films"]:
+        count = len(film["files"])
+        parts = [f"{film['title'][:30]} ({film['year']})"]
+        if film["language"]:
+            parts.append(film["language"].title())
+        parts.append(f"{count} file{'s' if count != 1 else ''}")
+        buttons.append([InlineKeyboardButton(" • ".join(parts), callback_data=f"flm_{film['qid']}")])
+    buttons.append([InlineKeyboardButton("📁 Show all files", callback_data=f"sw_vlt_{qid}")])
+    return f"🎞 **Your vault has {len(data['films'])} films called** `{data['clean_title']}`. Which one?", InlineKeyboardMarkup(buttons)
+
+async def send_posters(message: Message, films: list[dict]) -> None:
+    """Shows a poster per film above the picker. The picker works without them."""
+    posters = [
+        InputMediaPhoto(f"{POSTER_URL}{f['poster_path']}", caption=f"{f['title']} ({f['year']})")
+        for f in films if f.get("poster_path")
+    ]
+    if len(posters) < 2:
+        return
+    try:
+        await message.reply_media_group(posters[:10])
+    except Exception as e:
+        logger.warning(f"Could not send posters: {type(e).__name__}: {e}")
+
+@Client.on_callback_query(filters.regex(r"^(flm|flb)_"))
+async def choose_film_callback(client: Client, callback: CallbackQuery):
+    """Opens one film's files, or returns to the list of films sharing a title."""
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    action, qid = callback.data.split("_", 1)
+    await callback.answer()
+    text, markup = render_vault_view(qid) if action == "flm" else render_film_picker(qid)
+    await callback.message.edit_text(text, reply_markup=markup)
 
 def render_channel_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup | None]:
     data = SEARCH_CACHE.get(qid)
@@ -270,45 +337,24 @@ async def search_handler(client: Client, message: Message):
             )
         return
 
-    clean_title, detected_lang = extract_language_and_title(query)
-    search_term = clean_title if clean_title else query
-    qid = get_query_id(query)
-
-    suggested = await asyncio.to_thread(get_imdb_suggestion, search_term)
-
-    status_msg = await message.reply_text(f"🔍 Searching library for `{search_term}`...")
-    vault_results = await db.search_files(search_term, limit=50)
-
-    # Prioritize vault files matching requested language
-    if detected_lang and vault_results:
-        aliases = LANGUAGE_MAP.get(detected_lang, [detected_lang])
-        def vault_lang_score(doc):
-            fn = (doc.get("file_name", "") + " " + doc.get("caption", "")).lower()
-            return any(a in fn for a in aliases) or "multi" in fn or "dual" in fn
-        vault_results.sort(key=vault_lang_score, reverse=True)
-
-    # Fast direct dual-source search: Instant Vault & 30+ Cloud Torrent indexers
-    channel_results = []
-    torrent_results = []
+    status_msg = await message.reply_text(f"🔍 Searching library for `{query}`...")
+    result = await search_library(query)
 
     # Scenario 1: Vault has existing files (fastest, 0ms latency)
-    if vault_results:
-        SEARCH_CACHE[qid] = {
-            "query": query,
-            "clean_title": search_term,
-            "suggested_title": suggested,
-            "vault_results": vault_results,
-            "channel_results": [],
-            "torrent_results": torrent_results,
-            "vault_page": 0,
-            "channel_page": 0,
-            "torrent_page": 0
-        }
-        text, markup = render_vault_view(qid, page=0)
+    if result.files:
+        qid = cache_library_result(query, result)
+        films = SEARCH_CACHE[qid]["films"]
+        if films:
+            await send_posters(message, films)
+        text, markup = render_film_picker(qid) if films else render_vault_view(qid, page=0)
         await status_msg.edit_text(text, reply_markup=markup)
 
     # Scenario 2: Vault empty -> search 30+ online cloud torrents immediately
     else:
+        clean_title, _ = extract_language_and_title(query)
+        search_term = clean_title if clean_title else query
+        qid = get_query_id(query)
+        suggested = await asyncio.to_thread(get_imdb_suggestion, search_term)
         await status_msg.edit_text(f"⚡ Searching 30+ online cloud releases for `{search_term}`...")
         torrent_results = await asyncio.to_thread(search_torrents, query, 35)
 
@@ -355,15 +401,9 @@ async def suggestion_search_callback(client: Client, callback: CallbackQuery):
 
     await callback.message.edit_text(f"🔍 Searching for suggested title `{new_query}`...")
 
-    clean_title, detected_lang = extract_language_and_title(new_query)
+    clean_title, _ = extract_language_and_title(new_query)
     search_term = clean_title if clean_title else new_query
-    vault_results = await db.search_files(search_term, limit=50)
-    if detected_lang and vault_results:
-        aliases = LANGUAGE_MAP.get(detected_lang, [detected_lang])
-        def vault_lang_score(doc):
-            fn = (doc.get("file_name", "") + " " + doc.get("caption", "")).lower()
-            return any(a in fn for a in aliases) or "multi" in fn or "dual" in fn
-        vault_results.sort(key=vault_lang_score, reverse=True)
+    vault_results = (await search_library(new_query)).files
 
     channel_results = []
     if userbot_harvester.is_available():

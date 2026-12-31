@@ -2,6 +2,7 @@ from hydrogram import Client, filters
 from hydrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 import config
 from bot.utils.database import db
+from bot.utils.tmdb import ATTRIBUTION
 
 def is_authorized(user_id: int) -> bool:
     """Checks if a user is allowed to access the bot (fail-closed whitelist security)."""
@@ -24,17 +25,20 @@ async def start_handler(client: Client, message: Message):
     text = (
         f"👋 **Welcome to StreamVault, {message.from_user.first_name}!**\n\n"
         "🎬 **How to Search:**\n"
-        "Just type any movie or series name directly in this chat! (e.g. `Interstellar`, `Mirzapur`, `Leo`)\n\n"
+        "Just type any movie or series name directly in this chat! (e.g. `Interstellar`, `Mirzapur`, `Leo`)\n"
+        "Add a year, a language or both to narrow your vault: `Title 2023 tamil`\n\n"
         "⚡ **Available Commands:**\n"
         "• `/start` — Show this help menu & system status\n"
         "• `/leech` — Paste a magnet or `.torrent` and choose **Oracle VM** or **GitHub Actions**\n"
         "• `/status` — Check Oracle VM CPU, RAM, disk, GPU & leech queue\n"
+        "• `/refresh` — Update film details for library search\n"
         "• `/index @channel` — Index files from a public Telegram channel\n"
         "• `/logs` — View recent system activity logs\n"
         "• `/errors` — View recent system error logs\n\n"
         "💡 **Direct Streaming:**\n"
         "Paste any `magnet:?` link, upload a `.torrent` file, or forward any video to get an instant direct link.\n\n"
-        f"📊 **Database Stats:** `{total_files}` indexed files currently in vault."
+        f"📊 **Database Stats:** `{total_files}` indexed files currently in vault.\n\n"
+        f"__{ATTRIBUTION}__"
     )
     
     buttons = [

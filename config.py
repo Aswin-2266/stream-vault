@@ -45,6 +45,10 @@ STREAM_URL = os.getenv("STREAM_URL", f"http://localhost:{PORT}").rstrip("/")
 _parsed_stream = urlparse(STREAM_URL)
 SERVER_HOST_LABEL = os.getenv("SERVER_HOST_LABEL", "").strip() or (_parsed_stream.hostname or "Oracle Cloud")
 
+# --- Library Search ---
+# Optional TMDB key (v3) or access token (v4) used to identify films in the vault
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+
 # --- Channel Indexing List ---
 raw_channels = os.getenv("CHANNELS_TO_INDEX", "")
 CHANNELS_TO_INDEX = [c.strip() for c in raw_channels.split(",") if c.strip()]

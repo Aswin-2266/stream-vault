@@ -2,7 +2,13 @@ import re
 import datetime
 import certifi
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import UpdateOne
 import config
+from bot.utils.titles import parse_file_name
+
+def _details_from_name(file_name: str) -> dict:
+    parsed = parse_file_name(file_name)
+    return {k: parsed[k] for k in ("title", "title_keys", "year", "languages")}
 
 class Database:
     def __init__(self):
@@ -29,7 +35,7 @@ class Database:
             print(f"[!] Database Connection Error: {e}")
 
     async def init_indexes(self):
-        """Initializes TTL indexes (7 days) for error and system logs"""
+        """Initializes TTL indexes (7 days) for logs, and the lookup indexes for files"""
         if self._db is None:
             return
         try:
@@ -40,6 +46,11 @@ class Database:
                 await self._system_logs.create_index([("created_at", 1)], expireAfterSeconds=604800)
         except Exception as e:
             print(f"[!] Warning: Could not initialize log TTL indexes: {e}")
+        for field in ("unique_id", "file_id", "title_keys", "tmdb_id"):
+            try:
+                await self._files.create_index(field)
+            except Exception as e:
+                print(f"[!] Warning: Could not index files by {field}: {e}")
 
     async def save_file(self, file_info: dict) -> bool:
         """
@@ -54,9 +65,12 @@ class Database:
             return False
 
         file_info["updated_at"] = datetime.datetime.utcnow()
+        # Only for new records: saving a file again must not undo details found later.
+        details = _details_from_name(file_info.get("file_name", ""))
+        details = {k: v for k, v in details.items() if k not in file_info}
         await self._files.update_one(
             {"unique_id": unique_id},
-            {"$set": file_info},
+            {"$set": file_info, "$setOnInsert": details},
             upsert=True
         )
         return True
@@ -89,6 +103,39 @@ class Database:
             doc["_id"] = str(doc["_id"])
             results.append(doc)
         return results
+
+    async def add_missing_titles(self) -> int:
+        """Fills in title, year and languages for records saved before library search existed."""
+        if self._files is None:
+            return 0
+        updates = []
+        async for doc in self._files.find({"title_keys": {"$exists": False}}, {"file_name": 1}):
+            details = _details_from_name(doc.get("file_name") or "")
+            updates.append(UpdateOne({"_id": doc["_id"]}, {"$set": details}))
+        if updates:
+            await self._files.bulk_write(updates, ordered=False)
+        return len(updates)
+
+    async def find_files(self, query: dict, limit: int = 200) -> list[dict]:
+        """Files matching a MongoDB filter that are permanently stored in Telegram."""
+        if self._files is None:
+            return []
+        cursor = self._files.find({**query, "file_id": {"$exists": True, "$nin": ["", None]}}).limit(limit)
+        return [{**doc, "_id": str(doc["_id"])} async for doc in cursor]
+
+    async def distinct_title_keys(self) -> list[str]:
+        """Every known title, used to correct misspelt searches."""
+        if self._files is None:
+            return []
+        return [key for key in await self._files.distinct("title_keys") if key]
+
+    async def files_without_details(self, version: int) -> list[dict]:
+        """Stored files whose film details are missing or were made by an older version."""
+        return await self.find_files({"metadata_version": {"$ne": version}}, limit=0)
+
+    async def set_file_details(self, unique_id: str, details: dict) -> None:
+        if self._files is not None:
+            await self._files.update_one({"unique_id": unique_id}, {"$set": details})
 
     async def get_file_by_id(self, file_id: str) -> dict:
         """Fetch a single file document by its Telegram file_id or unique_id"""

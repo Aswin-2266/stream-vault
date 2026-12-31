@@ -32,6 +32,7 @@
 | :--- | :--- | :--- |
 | `/start` | `/start` | Welcome banner, whitelist verification, and live vault statistics. |
 | `/search` | `/search <title>` *(or send title directly)* | Multi-tab search gateway: Vault Files, Telegram Channels (1-2s copy), & Cloud Torrents. |
+| `/refresh` | `/refresh` | Reads audio languages and TMDB details for vault files that lack them. |
 | `/index` | `/index @channel_username` | Lightning channel crawler: indexes 2,000+ movies directly into MongoDB in seconds. |
 | `/index_batch` | `/index_batch @ch1 @ch2 @ch3` | Bulk crawler: sequentially indexes multiple movie dump channels into your vault. |
 | `/errors` | `/errors` | View recent system & cloud leech errors/warnings directly in Telegram with 1-tap clear. |
@@ -76,6 +77,7 @@ cp .env.example .env
 | `MONGO_URI` | MongoDB Atlas connection string |
 | `ALLOWED_USERS` | Comma-separated Telegram User IDs allowed to access the bot |
 | `PORT` | Web streaming server port (default: `7860`) |
+| `TMDB_API_KEY` | *(Optional)* TMDB key or access token, used to identify films in your vault |
 | `TELEGRAM_SESSION_STRING` | *(Optional)* MTProto Userbot Session for 2-second cloud channel harvesting |
 | `HARVEST_CHANNELS` | *(Optional)* Comma-separated movie channels to search (e.g. `@tamilblasters_official`) |
 
@@ -156,6 +158,22 @@ User Search: "<Title> <Language>"
 ```
 
 Both the **MongoDB Vault Tab** and the **Cloud Torrents Tab** enforce this hierarchy.
+
+---
+
+## 📁 Vault Search
+
+Type a title with a year, a language or both, in either order: `Title 2023`, `Title tamil`, `Title 2023 tamil`.
+
+- Results are ordered by title match, then year, language, resolution and size.
+- Words that belong to a title are kept, so `Hindi Medium 2017` searches for *Hindi Medium*.
+- Audio languages come from the file's own audio tracks (`ffprobe`), then its name, then the film's original language.
+- If several films in your vault share a title, the bot asks which one you mean.
+- Small spelling mistakes still find the closest titles.
+
+Run `/refresh` once after setting `TMDB_API_KEY` to identify files already in your vault. New files forwarded to the bot are identified automatically.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ---
 

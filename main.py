@@ -34,6 +34,10 @@ async def main():
     # Step 1: Connect to MongoDB Atlas
     db.connect()
     await db.init_indexes()
+    try:
+        await db.add_missing_titles()
+    except Exception as e:
+        logger.warning(f"Could not add titles to older vault files: {e}")
 
     # Step 1b: Initialize Non-blocking MongoDB Logging Pipeline
     from bot.utils.mongo_logger import setup_mongo_logging
@@ -75,6 +79,7 @@ async def main():
             BotCommand("start", "Start the bot & view available commands"),
             BotCommand("leech", "Paste a magnet link or .torrent to leech"),
             BotCommand("status", "Check Oracle VM CPU, RAM, disk & GPU stats"),
+            BotCommand("refresh", "Update film details for library search"),
             BotCommand("index", "Index files from a public channel (@channel)"),
             BotCommand("logs", "View recent system activity logs"),
             BotCommand("errors", "View recent system error logs")

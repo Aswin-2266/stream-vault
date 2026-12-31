@@ -10,6 +10,7 @@ from hydrogram.errors import (
 )
 import config
 from bot.utils.database import db
+from bot.handlers.library import refresh_in_background
 from bot.handlers.start import is_authorized
 
 VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".mov", ".flv", ".webm", ".ts", ".m4v", ".wmv", ".3gp")
@@ -238,6 +239,7 @@ async def auto_save_handler(client: Client, message: Message):
     }
 
     await db.save_file(file_info)
+    refresh_in_background(file_info)
     stream_link = f"{config.STREAM_URL}/stream/{unique_id}"
 
     caption = (
