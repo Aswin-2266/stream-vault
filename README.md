@@ -206,6 +206,7 @@ MEDIA_DIR/
 * [docs/setup-guide.md](docs/setup-guide.md) — Step-by-step credentials acquisition walkthrough.
 * [docs/architecture-plan.md](docs/architecture-plan.md) — Technical specifications and component architecture.
 * [docs/huggingface-deploy.md](docs/huggingface-deploy.md) — Docker container deployment guide.
+* [docs/CHANGELOGS](docs/CHANGELOGS) — What changed, by date.
 * [CONTINUE.md](CONTINUE.md) — Developer continuation prompt and Phase 2 roadmap.
 * [conversations/README.md](conversations/README.md) — Historical Antigravity design session archive.
 
