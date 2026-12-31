@@ -45,6 +45,9 @@ STREAM_URL = os.getenv("STREAM_URL", f"http://localhost:{PORT}").rstrip("/")
 _parsed_stream = urlparse(STREAM_URL)
 SERVER_HOST_LABEL = os.getenv("SERVER_HOST_LABEL", "").strip() or (_parsed_stream.hostname or "Oracle Cloud")
 
+# Chunks of 1 MiB fetched from Telegram at the same time for each stream
+STREAM_READ_AHEAD = max(1, min(8, int(os.getenv("STREAM_READ_AHEAD", "3"))))
+
 # --- Library Search ---
 # Optional TMDB key (v3) or access token (v4) used to identify films in the vault
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
