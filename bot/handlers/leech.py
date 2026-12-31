@@ -357,17 +357,21 @@ async def direct_magnet_interceptor(client: Client, message: Message):
         )
         message.stop_propagation()
 
-@Client.on_message(filters.document & filters.private, group=-1)
+async def _is_torrent_document(_, __, message: Message) -> bool:
+    doc = message.document
+    if not doc:
+        return False
+    file_name = (doc.file_name or "").strip().lower()
+    mime_type = (doc.mime_type or "").lower()
+    return file_name.endswith(".torrent") or mime_type == "application/x-bittorrent"
+
+torrent_doc_filter = filters.create(_is_torrent_document)
+
+@Client.on_message(filters.document & filters.private & torrent_doc_filter, group=-1)
 async def torrent_file_handler(client: Client, message: Message):
     """Saves uploaded .torrent, decodes metadata/magnet if possible, and prompts engine choice."""
     doc = message.document
-    if not doc:
-        return
     file_name = (doc.file_name or "").strip()
-    mime_type = (doc.mime_type or "").lower()
-    is_torrent = file_name.lower().endswith(".torrent") or mime_type == "application/x-bittorrent"
-    if not is_torrent:
-        return
 
     if not is_authorized(message.from_user.id):
         await message.reply_text("⛔ Unauthorized.")

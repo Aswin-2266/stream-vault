@@ -9,6 +9,7 @@ from hydrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, Inline
 import config
 from bot.utils.database import MEDIA_FOLDER, db
 from bot.utils.torrent import (
+    detect_audio_languages_strict,
     format_sources_footer,
     get_cached_torrent,
     get_imdb_suggestion,
@@ -351,6 +352,9 @@ def _store_torrent_search(
         "elapsed_s": search_result.get("elapsed_s"),
         "dropped_unrelated": search_result.get("dropped_unrelated", 0),
         "picker_qid": picker_qid,
+        "tor_quality_filter": None,
+        "tor_lang_filter": None,
+        "tor_show_dead": False,
         "vault_page": 0,
         "channel_page": 0,
         "torrent_page": 0,
@@ -358,18 +362,64 @@ def _store_torrent_search(
     SEARCH_CACHE[qid] = entry
     return entry
 
+def _quality_bucket(quality: str) -> str:
+    q = (quality or "").lower()
+    if "2160p" in q or "4k" in q or "uhd" in q:
+        return "4k"
+    if "1080p" in q:
+        return "1080"
+    if "720p" in q:
+        return "720"
+    return "other"
+
+def _item_matches_lang(item: dict, lang: str) -> bool:
+    if not lang:
+        return True
+    haystack = f"{item.get('title', '')} {item.get('languages', '')}"
+    return lang in detect_audio_languages_strict(haystack)
+
+def _get_filtered_torrents(data: dict) -> tuple[list[dict], int, bool]:
+    """Applies quality/language filters and hides 0-seed torrents unless toggled or all are dead."""
+    raw_list = data.get("torrent_results", [])
+    q_filter = data.get("tor_quality_filter")
+    l_filter = data.get("tor_lang_filter")
+    show_dead = bool(data.get("tor_show_dead", False))
+
+    matched = []
+    for item in raw_list:
+        if q_filter and _quality_bucket(item.get("quality", "")) != q_filter:
+            continue
+        if l_filter and not _item_matches_lang(item, l_filter):
+            continue
+        matched.append(item)
+
+    alive = [x for x in matched if (x.get("seeds", 0) or 0) > 0]
+    dead = [x for x in matched if (x.get("seeds", 0) or 0) <= 0]
+
+    if show_dead:
+        return matched, len(dead), False
+    if alive:
+        return alive, len(dead), False
+    # If every matching release has 0 seeds, show them with an honest note rather than an empty screen
+    return matched, len(dead), bool(dead)
+
 def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup | None]:
     data = SEARCH_CACHE.get(qid)
     if not data:
         return "❌ Search session expired. Please type the movie title again.", None
 
-    tor_list = data.get("torrent_results", [])
+    raw_tor_list = data.get("torrent_results", [])
     vault_list = data.get("vault_results", [])
     title = data["clean_title"]
     suggested = data.get("suggested_title")
 
-    if not tor_list:
+    if not raw_tor_list:
         return _build_no_results_card(data, qid)
+
+    tor_list, dead_count, all_dead_shown = _get_filtered_torrents(data)
+    q_filter = data.get("tor_quality_filter")
+    l_filter = data.get("tor_lang_filter")
+    show_dead = bool(data.get("tor_show_dead", False))
 
     total_items = len(tor_list)
     total_pages = max(1, math.ceil(total_items / 5))
@@ -381,13 +431,20 @@ def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
 
     lines = [
         f"⚡ **Cloud Torrents for:** `{title}`",
-        f"📄 *Page {page + 1} of {total_pages} • {total_items} releases found • 0 MB Hotspot Data*\n"
+        f"📄 *Page {page + 1} of {total_pages} • {total_items} releases shown • 0 MB Hotspot Data*\n"
     ]
     if data.get("note"):
         lines.insert(1, f"ℹ️ *{data['note']}*")
+    if all_dead_shown:
+        lines.insert(1, "⚠️ *All matching releases currently show 0 seeds.*")
+    elif dead_count > 0 and not show_dead:
+        lines.insert(1, f"🧹 *Hiding {dead_count} dead (0-seed) release{'s' if dead_count != 1 else ''}.*")
 
     buttons = []
     button_row = []
+
+    if not page_items:
+        lines.append("ℹ️ *No releases match your active filter. Tap **All** below to reset.*")
 
     for i, item in enumerate(page_items, start=1):
         name = item.get("title", "Unknown Release")
@@ -423,6 +480,46 @@ def render_torrent_view(qid: str, page: int = 0) -> tuple[str, InlineKeyboardMar
         if page < total_pages - 1:
             nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"pt_{page + 1}_{qid}"))
         buttons.append(nav_row)
+
+    # Quality filter chips (show when 2+ resolution buckets exist or a filter is active)
+    present_buckets = {_quality_bucket(x.get("quality", "")) for x in raw_tor_list}
+    q_chips = []
+    if len(present_buckets - {"other"}) >= 2 or q_filter:
+        all_lbl = "• All" if not q_filter else "All"
+        q_chips.append(InlineKeyboardButton(all_lbl, callback_data=f"tfq_all_{qid}"))
+        for bkey, blabel in (("1080", "1080p"), ("720", "720p"), ("4k", "4K")):
+            if bkey in present_buckets or q_filter == bkey:
+                lbl = f"• {blabel}" if q_filter == bkey else blabel
+                q_chips.append(InlineKeyboardButton(lbl, callback_data=f"tfq_{bkey}_{qid}"))
+    if q_chips:
+        buttons.append(q_chips)
+
+    # Language-only chip + dead-torrent toggle
+    toggle_row = []
+    req_lang = data.get("requested_lang")
+    lang_candidate = req_lang
+    if not lang_candidate:
+        present_langs = set()
+        for x in raw_tor_list:
+            present_langs.update(detect_audio_languages_strict(f"{x.get('title', '')} {x.get('languages', '')}"))
+        for preferred in ("tamil", "hindi", "telugu", "malayalam", "kannada"):
+            if preferred in present_langs and len(present_langs) > 1:
+                lang_candidate = preferred
+                break
+    if lang_candidate:
+        has_lang_items = any(_item_matches_lang(x, lang_candidate) for x in raw_tor_list)
+        has_non_lang_items = any(not _item_matches_lang(x, lang_candidate) for x in raw_tor_list)
+        if l_filter or (has_lang_items and has_non_lang_items):
+            if l_filter == lang_candidate:
+                toggle_row.append(InlineKeyboardButton(f"• {lang_candidate.title()} only", callback_data=f"tfl_all_{qid}"))
+            else:
+                toggle_row.append(InlineKeyboardButton(f"{lang_candidate.title()} only", callback_data=f"tfl_{lang_candidate}_{qid}"))
+
+    if dead_count > 0 and not all_dead_shown:
+        dead_lbl = f"Hide dead ({dead_count})" if show_dead else f"Show dead ({dead_count})"
+        toggle_row.append(InlineKeyboardButton(dead_lbl, callback_data=f"tfd_{qid}"))
+    if toggle_row:
+        buttons.append(toggle_row)
 
     if data.get("sources"):
         lines.append(
@@ -831,6 +928,62 @@ async def broaden_torrent_search_callback(client: Client, callback: CallbackQuer
         picker_qid=data.get("picker_qid"),
     )
     text, markup = render_torrent_view(new_qid, page=0)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@Client.on_callback_query(filters.regex(r"^tfq_"))
+async def filter_torrent_quality_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    parts = callback.data.split("_", 2)
+    if len(parts) < 3:
+        await callback.answer()
+        return
+    val, qid = parts[1], parts[2]
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        await callback.answer("Session expired.", show_alert=True)
+        return
+    data["tor_quality_filter"] = None if val == "all" else val
+    data["torrent_page"] = 0
+    await callback.answer(f"Filter: {'All' if val == 'all' else val.upper()}")
+    text, markup = render_torrent_view(qid, page=0)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@Client.on_callback_query(filters.regex(r"^tfl_"))
+async def filter_torrent_lang_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    parts = callback.data.split("_", 2)
+    if len(parts) < 3:
+        await callback.answer()
+        return
+    val, qid = parts[1], parts[2]
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        await callback.answer("Session expired.", show_alert=True)
+        return
+    data["tor_lang_filter"] = None if val == "all" else val
+    data["torrent_page"] = 0
+    await callback.answer(f"Language: {'All' if val == 'all' else val.title() + ' only'}")
+    text, markup = render_torrent_view(qid, page=0)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@Client.on_callback_query(filters.regex(r"^tfd_"))
+async def toggle_dead_torrents_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
+    qid = callback.data.replace("tfd_", "", 1)
+    data = SEARCH_CACHE.get(qid)
+    if not data:
+        await callback.answer("Session expired.", show_alert=True)
+        return
+    data["tor_show_dead"] = not bool(data.get("tor_show_dead", False))
+    data["torrent_page"] = 0
+    await callback.answer("Showing dead releases" if data["tor_show_dead"] else "Hiding dead releases")
+    text, markup = render_torrent_view(qid, page=0)
     await callback.message.edit_text(text, reply_markup=markup)
 
 @Client.on_callback_query(filters.regex(r"^sw_tor_"))

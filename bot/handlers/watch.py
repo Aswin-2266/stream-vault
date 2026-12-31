@@ -50,14 +50,25 @@ async def history_handler(client: Client, message: Message):
     await _send_list(message, None, "Watch history", "You have not played anything in the web player yet.")
 
 
-@Client.on_message(filters.document & filters.private)
+async def _is_subtitle_document(_, __, message: Message) -> bool:
+    doc = message.document
+    if not doc:
+        return False
+    return (doc.file_name or "").lower().endswith(subtitles.SUBTITLE_EXTENSIONS)
+
+subtitle_doc_filter = filters.create(_is_subtitle_document)
+
+@Client.on_message(filters.document & filters.private & subtitle_doc_filter, group=-1)
 async def subtitle_file_handler(client: Client, message: Message):
     """Attaches a .srt or .vtt file to the video it belongs to."""
     file_name = message.document.file_name or ""
-    if not file_name.lower().endswith(subtitles.SUBTITLE_EXTENSIONS) or not is_authorized(message.from_user.id):
+    if not is_authorized(message.from_user.id):
+        await message.reply_text("⛔ Unauthorized.")
+        message.stop_propagation()
         return
     if (message.document.file_size or 0) > subtitles.MAX_BYTES:
         await message.reply_text("❌ That subtitle file is over 5 MB, so it was not added.")
+        message.stop_propagation()
         return
     try:
         data = await client.download_media(message, in_memory=True)
@@ -65,6 +76,7 @@ async def subtitle_file_handler(client: Client, message: Message):
     except Exception as e:
         logger.warning(f"Could not read subtitle file: {type(e).__name__}: {e}")
         await message.reply_text("❌ That file could not be read as subtitles.")
+        message.stop_propagation()
         return
 
     base, language = subtitles.split_name(file_name)
@@ -93,10 +105,14 @@ async def subtitle_file_handler(client: Client, message: Message):
             [InlineKeyboardButton(v["file_name"][:60], callback_data=f"subs_{key}_{i}")] for i, v in enumerate(videos)
         ]
         await message.reply_text("Which video are these subtitles for?", reply_markup=InlineKeyboardMarkup(buttons))
+    message.stop_propagation()
 
 
 @Client.on_callback_query(filters.regex(r"^subs_"))
 async def choose_subtitle_video_callback(client: Client, callback: CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        await callback.answer("⛔ Unauthorized.", show_alert=True)
+        return
     _, key, index = callback.data.split("_")
     pending = _pending_subtitles.get(key)
     if not pending or pending["user_id"] != callback.from_user.id:

@@ -193,6 +193,100 @@ class TestTorrentSearchPrecision(unittest.TestCase):
         self.assertIn("5 unrelated hidden", footer)
         self.assertIn("3.1s", footer)
 
+    def test_quality_lang_filters_and_dead_toggle(self):
+        qid = get_query_id("filter_test_movie")
+        SEARCH_CACHE[qid] = {
+            "query": "Demo 2025 tamil",
+            "clean_title": "Demo (2025)",
+            "requested_lang": "tamil",
+            "vault_results": [],
+            "torrent_results": [
+                {"title": "Demo.2025.1080p.Tamil.WEB-DL", "quality": "1080p", "languages": "Tamil", "size": "2 GB", "seeds": 20, "seed_badge": "⚡ 20 Seeds", "hash": "1" * 40},
+                {"title": "Demo.2025.720p.English.WEB-DL", "quality": "720p", "languages": "English", "size": "1 GB", "seeds": 10, "seed_badge": "⚡ 10 Seeds", "hash": "2" * 40},
+                {"title": "Demo.2025.2160p.Tamil.WEB-DL", "quality": "2160p (4K)", "languages": "Tamil", "size": "6 GB", "seeds": 0, "seed_badge": "❌ 0 Seeds (Dead)", "hash": "3" * 40},
+            ],
+            "tor_quality_filter": None,
+            "tor_lang_filter": None,
+            "tor_show_dead": False,
+            "torrent_page": 0,
+        }
+        # Default hides 0-seed dead torrent, shows 2 alive, renders quality/lang/dead buttons
+        text, markup = render_torrent_view(qid, page=0)
+        self.assertIn("Hiding 1 dead", text)
+        self.assertIn("Demo.2025.1080p.Tamil", text)
+        self.assertIn("Demo.2025.720p.English", text)
+        self.assertNotIn("Demo.2025.2160p.Tamil", text)
+        cbs = [b.callback_data for r in markup.inline_keyboard for b in r]
+        self.assertIn(f"tfq_1080_{qid}", cbs)
+        self.assertIn(f"tfq_720_{qid}", cbs)
+        self.assertIn(f"tfl_tamil_{qid}", cbs)
+        self.assertIn(f"tfd_{qid}", cbs)
+        for cb in cbs:
+            self.assertLessEqual(len(cb.encode("utf-8")), 64)
+
+        # Toggle Show dead -> reveals 4K 0-seed release
+        SEARCH_CACHE[qid]["tor_show_dead"] = True
+        text2, markup2 = render_torrent_view(qid, page=0)
+        self.assertIn("Demo.2025.2160p.Tamil", text2)
+        labels2 = [b.text for r in markup2.inline_keyboard for b in r]
+        self.assertIn("Hide dead (1)", labels2)
+
+        # Filter to Tamil only + 1080p
+        SEARCH_CACHE[qid]["tor_lang_filter"] = "tamil"
+        SEARCH_CACHE[qid]["tor_quality_filter"] = "1080"
+        text3, _ = render_torrent_view(qid, page=0)
+        self.assertIn("Demo.2025.1080p.Tamil", text3)
+        self.assertNotIn("Demo.2025.720p.English", text3)
+        self.assertNotIn("Demo.2025.2160p.Tamil", text3)
+
+    def test_all_dead_releases_still_shown_with_warning(self):
+        qid = get_query_id("all_dead_movie")
+        SEARCH_CACHE[qid] = {
+            "query": "Old 2010",
+            "clean_title": "Old (2010)",
+            "vault_results": [],
+            "torrent_results": [
+                {"title": "Old.2010.720p.mkv", "quality": "720p", "languages": "English", "size": "1 GB", "seeds": 0, "seed_badge": "❌ 0 Seeds (Dead)", "hash": "9" * 40},
+            ],
+            "tor_show_dead": False,
+            "torrent_page": 0,
+        }
+        text, _ = render_torrent_view(qid, page=0)
+        self.assertIn("All matching releases currently show 0 seeds", text)
+        self.assertIn("Old.2010.720p.mkv", text)
+
+    def test_document_filters_do_not_shadow_each_other(self):
+        import asyncio
+        from bot.handlers.leech import _is_torrent_document
+        from bot.handlers.watch import _is_subtitle_document
+
+        def fake_msg(file_name, mime_type=""):
+            m = MagicMock()
+            m.document = MagicMock()
+            m.document.file_name = file_name
+            m.document.mime_type = mime_type
+            return m
+
+        async def check():
+            tor_msg = fake_msg("Movie.torrent", "application/x-bittorrent")
+            srt_msg = fake_msg("Movie.ta.srt", "text/plain")
+            vtt_msg = fake_msg("Movie.en.vtt", "text/vtt")
+            mkv_msg = fake_msg("Movie.mkv", "video/x-matroska")
+
+            self.assertTrue(await _is_torrent_document(None, None, tor_msg))
+            self.assertFalse(await _is_subtitle_document(None, None, tor_msg))
+
+            self.assertFalse(await _is_torrent_document(None, None, srt_msg))
+            self.assertTrue(await _is_subtitle_document(None, None, srt_msg))
+
+            self.assertFalse(await _is_torrent_document(None, None, vtt_msg))
+            self.assertTrue(await _is_subtitle_document(None, None, vtt_msg))
+
+            self.assertFalse(await _is_torrent_document(None, None, mkv_msg))
+            self.assertFalse(await _is_subtitle_document(None, None, mkv_msg))
+
+        asyncio.run(check())
+
 
 if __name__ == "__main__":
     unittest.main()
