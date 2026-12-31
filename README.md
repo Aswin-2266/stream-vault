@@ -32,7 +32,10 @@
 | :--- | :--- | :--- |
 | `/start` | `/start` | Welcome banner, whitelist verification, and live vault statistics. |
 | `/search` | `/search <title>` *(or send title directly)* | Multi-tab search gateway: Vault Files, Telegram Channels (1-2s copy), & Cloud Torrents. |
-| `/refresh` | `/refresh` | Reads audio languages and TMDB details for vault files that lack them. |
+| `/continue` | `/continue` | Lists videos you started in the web player and have not finished. |
+| `/history` | `/history` | Lists what you have played in the web player, most recent first. |
+| `/refresh` | `/refresh` | Scans your media folder, then reads audio languages and TMDB details for files that lack them. |
+| **Subtitles** | Send a `.srt` or `.vtt` file to the bot | Adds it to the matching video in the web player. |
 | `/index` | `/index @channel_username` | Lightning channel crawler: indexes 2,000+ movies directly into MongoDB in seconds. |
 | `/index_batch` | `/index_batch @ch1 @ch2 @ch3` | Bulk crawler: sequentially indexes multiple movie dump channels into your vault. |
 | `/errors` | `/errors` | View recent system & cloud leech errors/warnings directly in Telegram with 1-tap clear. |
@@ -77,6 +80,8 @@ cp .env.example .env
 | `MONGO_URI` | MongoDB Atlas connection string |
 | `ALLOWED_USERS` | Comma-separated Telegram User IDs allowed to access the bot |
 | `PORT` | Web streaming server port (default: `7860`) |
+| `MEDIA_DIR` | *(Optional)* Folder on the server with your own videos, streamed whole at any size |
+| `STREAM_READ_AHEAD` | *(Optional)* 1 MB chunks fetched from Telegram at once per stream (default: `3`) |
 | `TMDB_API_KEY` | *(Optional)* TMDB key or access token, used to identify films in your vault |
 | `TELEGRAM_SESSION_STRING` | *(Optional)* MTProto Userbot Session for 2-second cloud channel harvesting |
 | `HARVEST_CHANNELS` | *(Optional)* Comma-separated movie channels to search (e.g. `@tamilblasters_official`) |
@@ -174,6 +179,25 @@ Type a title with a year, a language or both, in either order: `Title 2023`, `Ti
 Run `/refresh` once after setting `TMDB_API_KEY` to identify files already in your vault. New files forwarded to the bot are identified automatically.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+---
+
+## ▶️ Watching
+
+**Web player.** Every file the bot delivers comes with a *Watch in browser* link. It remembers where you stopped, on any device. Each person gets their own link, so do not share it. Browsers cannot play every format (HEVC video and AC3 or DTS audio often fail). For those, open the stream link in VLC, which does not save your place.
+
+**Subtitles.** Send the bot a `.srt` or `.vtt` file named like the video. Add a language before the extension to label it: `Film.2010.ta.srt`.
+
+**Large files.** Telegram limits uploads to 2 GB, so bigger videos are split into parts, and each part is checked against the limit. To keep a video whole, put it in `MEDIA_DIR` on the server and send `/refresh`. These files stream from disk, and the storage cleaner never deletes them.
+
+**TV apps.** [Jellyfin](https://jellyfin.org) can use the same folder. Name files the way it expects, and both will recognise them:
+
+```text
+MEDIA_DIR/
+└── Film Name (2010)/
+    ├── Film Name (2010).mkv
+    └── Film Name (2010).ta.srt
+```
 
 ---
 

@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import aclosing
 from aiohttp import web
 import config
+from bot.utils import player
 from bot.utils.database import db
 
 logger = logging.getLogger("Streamer")
@@ -192,6 +193,7 @@ async def start_web_server():
     """Initializes and runs the streaming HTTP web server"""
     app = web.Application()
     app.add_routes(routes)
+    app.add_routes(player.routes)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, config.HOST, config.PORT)

@@ -1,6 +1,5 @@
 import os
 import re
-import math
 import time
 import html
 import shutil
@@ -9,10 +8,10 @@ import hashlib
 import secrets
 import logging
 import mimetypes
-import subprocess
 import requests
 from hydrogram import Client
 import config
+from bot.utils.splitter import TELEGRAM_MAX_BYTES, split_video_file
 from bot.utils.database import db
 from bot.utils.cleaner import clean_storage
 from bot.utils.fast_upload import fast_send_document, NonBlockingProgressReporter
@@ -21,7 +20,6 @@ from bot.handlers.indexer import format_size
 logger = logging.getLogger("VMLeech")
 
 # Safe Telegram Free Upload limit (1.95 GB)
-TELEGRAM_MAX_BYTES = 1950 * 1024 * 1024
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".webm", ".ts", ".m4v", ".mov")
 IGNORED_META_EXTS = (".aria2",)
 
@@ -337,71 +335,9 @@ def find_download_files(download_dir: str, allow_any_type: bool = False) -> list
     return result
 
 def split_video_lossless(file_path: str) -> list[str]:
-    file_size = os.path.getsize(file_path)
-    if file_size <= TELEGRAM_MAX_BYTES:
-        return [file_path]
-
     if not file_path.lower().endswith(VIDEO_EXTS):
         return [file_path]
-
-    logger.info(f"File exceeds 1.95 GB ({format_size(file_size)}). Performing lossless ffmpeg split...")
-    duration = 0.0
-    try:
-        cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file_path]
-        res = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode().strip()
-        duration = float(res)
-    except Exception as e:
-        logger.warning(f"ffprobe duration lookup failed: {e}")
-
-    num_parts = math.ceil(file_size / TELEGRAM_MAX_BYTES)
-    if num_parts < 2 or duration <= 0:
-        return [file_path]
-
-    segment_time = duration / num_parts
-    base_name, ext = os.path.splitext(file_path)
-    out_pattern = f"{base_name}.part%02d{ext}"
-
-    split_cmd = [
-        "ffmpeg", "-y", "-i", file_path,
-        "-c", "copy", "-map", "0",
-        "-f", "segment", "-segment_time", str(segment_time),
-        "-reset_timestamps", "1",
-        out_pattern
-    ]
-    directory = os.path.dirname(file_path) or "."
-    base_fn = os.path.basename(base_name)
-
-    def _cleanup_partial_parts():
-        for f in os.listdir(directory):
-            if f.startswith(base_fn + ".part") and f.endswith(ext):
-                try:
-                    os.remove(os.path.join(directory, f))
-                except Exception:
-                    pass
-
-    try:
-        subprocess.run(split_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-    except Exception as e:
-        _cleanup_partial_parts()
-        logger.error(f"ffmpeg split execution failed for {os.path.basename(file_path)}: {type(e).__name__}")
-        raise RuntimeError(f"Video splitting failed for {os.path.basename(file_path)}; partial parts removed.") from e
-
-    parts = []
-    for f in sorted(os.listdir(directory)):
-        if f.startswith(base_fn + ".part") and f.endswith(ext):
-            part_p = os.path.join(directory, f)
-            if os.path.getsize(part_p) > 0:
-                parts.append(part_p)
-            else:
-                try:
-                    os.remove(part_p)
-                except Exception:
-                    pass
-
-    if not parts:
-        raise RuntimeError(f"Video splitting produced no valid output parts for {os.path.basename(file_path)}.")
-
-    return parts
+    return split_video_file(file_path)
 
 class VMLeechManager:
     """

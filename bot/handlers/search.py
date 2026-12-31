@@ -6,9 +6,10 @@ import asyncio
 from hydrogram import Client, filters
 from hydrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 import config
-from bot.utils.database import db
+from bot.utils.database import MEDIA_FOLDER, db
 from bot.utils.torrent import search_torrents, extract_language_and_title, get_imdb_suggestion, get_cached_torrent
 from bot.utils.library import LibraryResult, audio_label, films_to_choose_from, search_library
+from bot.utils.player import watch_link
 from bot.utils.tmdb import POSTER_URL
 from bot.utils.userbot import userbot_harvester
 from bot.handlers.start import is_authorized
@@ -622,6 +623,19 @@ async def deliver_file_callback(client: Client, callback: CallbackQuery):
     file_size = format_size(file_doc.get("file_size", 0))
     stream_link = f"{config.STREAM_URL}/stream/{unique_id}"
 
+    watch_url = await watch_link(callback.from_user.id, unique_id)
+    watch_line = f"\n\n▶️ [Watch in browser]({watch_url}) (remembers where you stopped)" if watch_url else ""
+
+    if file_doc.get("source") == MEDIA_FOLDER:
+        await callback.answer()
+        await callback.message.reply_text(
+            f"🎬 **{file_name}**\n\n"
+            f"📦 **Size:** `{file_size}`\n"
+            f"🔗 **Direct Stream / Download (VLC/Browser):**\n`{stream_link}`{watch_line}",
+            disable_web_page_preview=True
+        )
+        return
+
     if not tg_file_id:
         await callback.answer("Not uploaded to Telegram Vault yet.", show_alert=True)
         await callback.message.reply_text(
@@ -635,7 +649,7 @@ async def deliver_file_callback(client: Client, callback: CallbackQuery):
     caption = (
         f"🎬 **{file_name}**\n\n"
         f"📦 **Size:** `{file_size}`\n"
-        f"🔗 **Direct Stream / Download (VLC/Browser):**\n`{stream_link}`"
+        f"🔗 **Direct Stream / Download (VLC/Browser):**\n`{stream_link}`{watch_line}"
     )
 
     try:

@@ -12,8 +12,8 @@ import config
 from bot.utils.database import db
 from bot.handlers.library import refresh_in_background
 from bot.handlers.start import is_authorized
-
-VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".mov", ".flv", ".webm", ".ts", ".m4v", ".wmv", ".3gp")
+from bot.utils.player import watch_link
+from bot.utils.titles import VIDEO_EXTENSIONS
 
 def format_size(bytes_size: int) -> str:
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -214,6 +214,9 @@ async def auto_save_handler(client: Client, message: Message):
             f"📦 **Size:** `{format_size(existing_file.get('file_size', file_size))}`\n\n"
             f"🔗 **Direct Stream Link (VLC/Browser):**\n`{stream_link}`"
         )
+        watch_url = await watch_link(message.from_user.id, saved_unique_id)
+        if watch_url:
+            caption += f"\n\n▶️ [Watch in browser]({watch_url}) (remembers where you stopped)"
         await message.reply_text(caption)
         return
 
@@ -248,4 +251,7 @@ async def auto_save_handler(client: Client, message: Message):
         f"📦 **Size:** `{format_size(file_size)}`\n\n"
         f"🔗 **Direct Stream Link (VLC/Browser):**\n`{stream_link}`"
     )
+    watch_url = await watch_link(message.from_user.id, unique_id)
+    if watch_url:
+        caption += f"\n\n▶️ [Watch in browser]({watch_url}) (remembers where you stopped)"
     await status.edit_text(caption)

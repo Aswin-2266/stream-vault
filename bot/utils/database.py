@@ -1,10 +1,15 @@
 import re
 import datetime
+import secrets
 import certifi
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import UpdateOne
+from pymongo import ReturnDocument, UpdateOne
 import config
 from bot.utils.titles import parse_file_name
+
+MEDIA_FOLDER = "media_folder"
+# Files that can be played at any time: kept in Telegram, or in the server's media folder.
+_AVAILABLE = {"$or": [{"file_id": {"$exists": True, "$nin": ["", None]}}, {"source": MEDIA_FOLDER}]}
 
 def _details_from_name(file_name: str) -> dict:
     parsed = parse_file_name(file_name)
@@ -18,6 +23,8 @@ class Database:
         self._queue = None
         self._error_logs = None
         self._system_logs = None
+        self._watches = None
+        self._subtitles = None
 
     def connect(self):
         if not config.MONGO_URI:
@@ -30,6 +37,8 @@ class Database:
             self._queue = self._db["leech_queue"]
             self._error_logs = self._db["error_logs"]
             self._system_logs = self._db["system_logs"]
+            self._watches = self._db["watches"]
+            self._subtitles = self._db["subtitles"]
             print("[+] Database: Connected successfully to MongoDB Atlas.")
         except Exception as e:
             print(f"[!] Database Connection Error: {e}")
@@ -51,6 +60,12 @@ class Database:
                 await self._files.create_index(field)
             except Exception as e:
                 print(f"[!] Warning: Could not index files by {field}: {e}")
+        try:
+            await self._watches.create_index("token", unique=True)
+            await self._watches.create_index([("user_id", 1), ("unique_id", 1)], unique=True)
+            await self._subtitles.create_index("unique_id")
+        except Exception as e:
+            print(f"[!] Warning: Could not index watch history: {e}")
 
     async def save_file(self, file_info: dict) -> bool:
         """
@@ -89,11 +104,11 @@ class Database:
 
         # Create regex pattern matching all tokens in any order
         # e.g. "Avatar 2" -> pattern matches items containing both Avatar and 2
-        # Only return records that have a permanent Telegram file_id uploaded
+        # Only return files that can be played at any time
         regex_pattern = "".join([f"(?=.*{re.escape(token)})" for token in tokens])
         search_filter = {
             "file_name": {"$regex": regex_pattern, "$options": "i"},
-            "file_id": {"$exists": True, "$nin": ["", None]}
+            **_AVAILABLE
         }
 
         cursor = self._files.find(search_filter).limit(limit)
@@ -117,10 +132,10 @@ class Database:
         return len(updates)
 
     async def find_files(self, query: dict, limit: int = 200) -> list[dict]:
-        """Files matching a MongoDB filter that are permanently stored in Telegram."""
+        """Files matching a MongoDB filter that can be played at any time."""
         if self._files is None:
             return []
-        cursor = self._files.find({**query, "file_id": {"$exists": True, "$nin": ["", None]}}).limit(limit)
+        cursor = self._files.find({**query, **_AVAILABLE}).limit(limit)
         return [{**doc, "_id": str(doc["_id"])} async for doc in cursor]
 
     async def distinct_title_keys(self) -> list[str]:
@@ -136,6 +151,60 @@ class Database:
     async def set_file_details(self, unique_id: str, details: dict) -> None:
         if self._files is not None:
             await self._files.update_one({"unique_id": unique_id}, {"$set": details})
+
+    async def media_folder_files(self) -> list[dict]:
+        if self._files is None:
+            return []
+        return [doc async for doc in self._files.find({"source": MEDIA_FOLDER})]
+
+    async def remove_media_folder_files(self, unique_ids: list[str]) -> None:
+        if self._files is not None:
+            await self._files.delete_many({"source": MEDIA_FOLDER, "unique_id": {"$in": unique_ids}})
+
+    async def start_watch(self, user_id: int, unique_id: str) -> str | None:
+        """The token of one person's player for one file. It stays the same every time."""
+        if self._watches is None:
+            return None
+        watch = await self._watches.find_one_and_update(
+            {"user_id": user_id, "unique_id": unique_id},
+            {"$setOnInsert": {"token": secrets.token_urlsafe(16)}},
+            upsert=True, return_document=ReturnDocument.AFTER
+        )
+        return watch["token"]
+
+    async def get_watch(self, token: str) -> dict | None:
+        return await self._watches.find_one({"token": token}) if self._watches is not None else None
+
+    async def save_progress(self, token: str, position: float, duration: float, finished: bool) -> None:
+        if self._watches is not None:
+            await self._watches.update_one({"token": token}, {"$set": {
+                "position": position, "duration": duration, "finished": finished,
+                "watched_at": datetime.datetime.utcnow()
+            }})
+
+    async def list_watches(self, user_id: int, finished: bool | None, limit: int) -> list[tuple[dict, dict]]:
+        """(watch, file) pairs this person has played, most recent first."""
+        if self._watches is None:
+            return []
+        query = {"user_id": user_id, "watched_at": {"$exists": True}}
+        if finished is not None:
+            query["finished"] = finished
+        watches = [w async for w in self._watches.find(query).sort("watched_at", -1).limit(limit)]
+        ids = [w["unique_id"] for w in watches]
+        files = {d["unique_id"]: d async for d in self._files.find({"unique_id": {"$in": ids}})}
+        return [(w, files[w["unique_id"]]) for w in watches if w["unique_id"] in files]
+
+    async def add_subtitle(self, unique_id: str, item: dict) -> None:
+        """Stores a subtitle track, replacing an earlier one in the same language."""
+        if self._subtitles is not None:
+            await self._subtitles.update_one(
+                {"unique_id": unique_id, "code": item["code"]}, {"$set": item}, upsert=True
+            )
+
+    async def get_subtitles(self, unique_id: str) -> list[dict]:
+        if self._subtitles is None:
+            return []
+        return [item async for item in self._subtitles.find({"unique_id": unique_id}).sort("label", 1)]
 
     async def get_file_by_id(self, file_id: str) -> dict:
         """Fetch a single file document by its Telegram file_id or unique_id"""

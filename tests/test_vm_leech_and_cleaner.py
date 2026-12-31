@@ -12,11 +12,15 @@ class TestVMLeechAndCleaner(unittest.TestCase):
         os.makedirs(self.test_dir, exist_ok=True)
         self.original_download_dir = config.DOWNLOAD_DIR
         self.original_retention = config.STORAGE_RETENTION_DAYS
+        self.original_disk_limit = config.MAX_DISK_USAGE_PERCENT
         config.DOWNLOAD_DIR = self.test_dir
+        # Keep the result independent of how full this computer's disk is
+        config.MAX_DISK_USAGE_PERCENT = 100
 
     def tearDown(self):
         config.DOWNLOAD_DIR = self.original_download_dir
         config.STORAGE_RETENTION_DAYS = self.original_retention
+        config.MAX_DISK_USAGE_PERCENT = self.original_disk_limit
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 

@@ -7,6 +7,7 @@ from hydrogram.types import Message
 
 from bot.handlers.start import is_authorized
 from bot.utils import library, tmdb
+from bot.utils.media_folder import scan_media_folder
 
 logger = logging.getLogger("LibraryHandler")
 
@@ -29,7 +30,7 @@ def refresh_in_background(file_info: dict) -> None:
 
 @Client.on_message(filters.command("refresh") & filters.private)
 async def refresh_library_handler(client: Client, message: Message):
-    """Reads audio languages and TMDB details for every vault file that lacks them."""
+    """Scans the media folder, then finds details for every vault file that lacks them."""
     if not is_authorized(message.from_user.id):
         await message.reply_text("⛔ Unauthorized.")
         return
@@ -45,12 +46,15 @@ async def refresh_library_handler(client: Client, message: Message):
         except Exception:
             pass
 
+    changes = await scan_media_folder()
     counts = await library.refresh_library(show_progress)
     lines = [
         "✅ **Library refreshed**\n",
         f"• Files checked: `{counts['checked']}`",
         f"• Films identified: `{counts['identified']}`",
     ]
+    if any(changes.values()):
+        lines.append(f"• Media folder: `{changes['added']}` added, `{changes['removed']}` removed")
     if counts["failed"]:
         lines.append(f"• Failed: `{counts['failed']}` (see /logs)")
     if not tmdb.is_configured():

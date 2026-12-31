@@ -19,6 +19,7 @@ from bot.utils.streamer import set_bot_instance, start_web_server
 from bot.utils.tunnel import start_tunnel, stop_tunnel
 from bot.utils.vm_leech import vm_leech_manager
 from bot.utils.cleaner import start_storage_cleaner
+from bot.utils.media_folder import scan_media_folder
 from bot.utils.userbot import userbot_harvester
 
 # Setup structured logging
@@ -36,8 +37,9 @@ async def main():
     await db.init_indexes()
     try:
         await db.add_missing_titles()
+        await scan_media_folder()
     except Exception as e:
-        logger.warning(f"Could not add titles to older vault files: {e}")
+        logger.warning(f"Could not update the library at startup: {type(e).__name__}: {e}")
 
     # Step 1b: Initialize Non-blocking MongoDB Logging Pipeline
     from bot.utils.mongo_logger import setup_mongo_logging
@@ -79,6 +81,8 @@ async def main():
             BotCommand("start", "Start the bot & view available commands"),
             BotCommand("leech", "Paste a magnet link or .torrent to leech"),
             BotCommand("status", "Check Oracle VM CPU, RAM, disk & GPU stats"),
+            BotCommand("continue", "Pick up a video where you stopped"),
+            BotCommand("history", "See what you have watched"),
             BotCommand("refresh", "Update film details for library search"),
             BotCommand("index", "Index files from a public channel (@channel)"),
             BotCommand("logs", "View recent system activity logs"),

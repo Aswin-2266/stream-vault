@@ -399,12 +399,15 @@ class TestSecurityAndReliabilityFixes(unittest.TestCase):
         db_obj._files = mock_col
 
         asyncio.run(db_obj.search_files("Inception"))
-        self.assertIn("file_id", captured["filter"])
-        self.assertEqual(captured["filter"]["file_id"], {"$exists": True, "$nin": ["", None]})
+        # Only files kept in Telegram, or in the server's own media folder
+        self.assertEqual(captured["filter"]["$or"], [
+            {"file_id": {"$exists": True, "$nin": ["", None]}}, {"source": "media_folder"}
+        ])
 
     def test_split_failure_removes_partial_parts_and_raises(self):
         from unittest.mock import patch
-        from bot.utils.vm_leech import split_video_lossless, TELEGRAM_MAX_BYTES
+        from bot.utils.splitter import TELEGRAM_MAX_BYTES
+        from bot.utils.vm_leech import split_video_lossless
 
         big_file = os.path.join(self.test_dir, "movie.mkv")
         with open(big_file, "wb") as f:
@@ -418,8 +421,8 @@ class TestSecurityAndReliabilityFixes(unittest.TestCase):
                 pf.write(b"corrupt partial")
             raise RuntimeError("ffmpeg crashed")
 
-        with patch("bot.utils.vm_leech.subprocess.check_output", return_value=b"3600.0"), \
-             patch("bot.utils.vm_leech.subprocess.run", side_effect=fake_run):
+        with patch("bot.utils.splitter.subprocess.check_output", return_value=b"3600.0"), \
+             patch("bot.utils.splitter.subprocess.run", side_effect=fake_run):
             with self.assertRaises(RuntimeError):
                 split_video_lossless(big_file)
 

@@ -48,6 +48,10 @@ SERVER_HOST_LABEL = os.getenv("SERVER_HOST_LABEL", "").strip() or (_parsed_strea
 # Chunks of 1 MiB fetched from Telegram at the same time for each stream
 STREAM_READ_AHEAD = max(1, min(8, int(os.getenv("STREAM_READ_AHEAD", "3"))))
 
+# --- Media Folder ---
+# Optional folder on the server whose videos are streamed whole and never cleaned up
+MEDIA_DIR = os.getenv("MEDIA_DIR", "").strip()
+
 # --- Library Search ---
 # Optional TMDB key (v3) or access token (v4) used to identify films in the vault
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()

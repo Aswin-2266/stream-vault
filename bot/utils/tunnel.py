@@ -3,6 +3,7 @@ import re
 import time
 import subprocess
 import atexit
+import threading
 
 tunnel_process = None
 
@@ -46,12 +47,18 @@ def start_tunnel(port: int = 7860) -> str:
             if match:
                 tunnel_url = match.group(0)
                 print(f"[+] Cloudflare Public Stream URL: {tunnel_url}")
+                # Keep reading its log, or the pipe fills up and cloudflared stops serving.
+                threading.Thread(target=_drain, args=(tunnel_process.stderr,), daemon=True).start()
                 return tunnel_url
 
     except Exception as e:
         print(f"[!] Could not start Cloudflare tunnel: {e}")
 
     return None
+
+def _drain(stream):
+    for _ in stream:
+        pass
 
 def stop_tunnel():
     global tunnel_process

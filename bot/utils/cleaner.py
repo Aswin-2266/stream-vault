@@ -64,6 +64,8 @@ def clean_storage(protected_dirs: set[str] | None = None) -> dict:
         return {"deleted_files": 0, "freed_mb": 0.0, "reason": "dir_not_found"}
 
     active_protected = {os.path.abspath(p) for p in protected_dirs} if protected_dirs is not None else _get_protected_task_dirs(download_dir)
+    if config.MEDIA_DIR:
+        active_protected.add(os.path.abspath(config.MEDIA_DIR))
     torrents_dir = os.path.abspath(os.path.join(download_dir, "torrents"))
 
     now = time.time()

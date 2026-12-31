@@ -8,6 +8,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".mov", ".flv", ".webm", ".ts", ".m4v", ".wmv", ".3gp")
+
 # name -> (ISO 639-1 used by TMDB, ISO 639-2 used in audio tracks, short tag used in file names)
 LANGUAGES = {
     "tamil": ("ta", "tam", "tam"),
